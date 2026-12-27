@@ -20,3 +20,28 @@ test('cross-organization folder and upload access blocked',async()=>{assert.equa
 test('invalid size and unconnected drive do not upload',async()=>{assert.equal((await req('/api/uploads','POST',member,{org,parts:['x'],name:'x',size:0}))[0],400);assert.equal((await req('/api/uploads','POST',member,{org,parts:['x'],name:'x',size:1}))[0],503)});
 test('upload session ownership enforced and members cannot see other uploads',async()=>{const id='e'.repeat(64);db.prepare('INSERT INTO uploads(id,org,member,folder,name,mime,size,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,org,memberId,'event','x.mp4','video/mp4',8,'complete',Date.now(),Date.now());assert.equal((await req('/api/uploads/'+id+'/status','GET',other))[0],403);const x=(await req('/api/uploads','GET',other))[1];assert.equal(x.uploads.length,0);const v=(await req('/api/uploads','GET',member))[1];assert.equal(v.uploads.length,1);assert.equal(v.uploads[0].session,undefined);assert.equal(v.uploads[0].driveId,undefined)});
 test('disabled users immediately lose session',async()=>{assert.equal((await req('/api/admin/members/'+memberId,'PATCH',admin,{active:false}))[0],200);assert.equal((await req('/api/me','GET',member))[0],401)});
+test('mocked Drive resumable upload: bytes, status, completion and archive permission',async()=>{
+ const real=globalThis.fetch;let stored=0,creates=0;
+ const m=(await req('/api/admin/members','POST',admin,{name:'Upload user',org}))[1];
+ const user=(await req('/api/login','POST',null,{code:m.code}))[1].token;
+ db.prepare('INSERT INTO config(key,value) VALUES(?,?)').run('refresh',await encrypt(e,'refresh'));
+ db.prepare('INSERT INTO config(key,value) VALUES(?,?)').run('access',await encrypt(e,JSON.stringify({token:'access',expires:Date.now()+3600000})));
+ db.prepare('UPDATE orgs SET root=? WHERE id=?').run('ROOT',org);
+ globalThis.fetch=async(url,init)=>{
+   const u=new URL(url);
+   if(u.pathname==='/drive/v3/files'&&init.method==='POST'){creates++;const b=JSON.parse(init.body);assert.equal(b.parents[0],'ROOT');return new Response(JSON.stringify({id:'FOLDER'}),{status:200})}
+   if(u.pathname==='/upload/drive/v3/files'&&init.method==='POST'){const b=JSON.parse(init.body);assert.equal(b.parents[0],'FOLDER');assert.equal(b.name,'test.mp4');return new Response(null,{status:200,headers:{Location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=secret'}})}
+   if(u.pathname==='/upload/drive/v3/files'&&init.method==='PUT'){
+     if(init.headers['Content-Range'].startsWith('bytes */'))return new Response(null,{status:308,headers:stored?{Range:'bytes=0-'+(stored-1)}:{}});
+     assert.equal(init.body.byteLength,Number(init.headers['Content-Length']));stored+=init.body.byteLength;
+     return stored===262145?new Response(JSON.stringify({id:'DRIVE_FILE',size:'262145'}),{status:200}):new Response(null,{status:308,headers:{Range:'bytes=0-'+(stored-1)}})
+   }
+   throw Error('Unexpected Google URL '+url)
+ };
+ try{
+ const [s,v]=await req('/api/uploads','POST',user,{org,parts:['event'],name:'test.mp4',mime:'video/mp4',size:262145});assert.equal(s,201);assert.equal(v.session,undefined);assert.equal(creates,1);const id=v.id;
+ const put=async(start,end)=>{const payload=new Uint8Array(end-start+1);const r=await worker.fetch(new Request('https://example.worker.dev/api/uploads/'+id+'/chunk',{method:'PUT',headers:{Origin:'https://example.com',Authorization:'Bearer '+user,'Content-Range':'bytes '+start+'-'+end+'/262145','Content-Length':String(payload.length)},body:payload}),e);return [r.status,await r.json()]};
+ assert.equal((await put(5,262144))[0],409);const [s1,v1]=await put(0,262143);assert.equal(s1,200);assert.equal(v1.offset,262144);assert.equal((await req('/api/uploads/'+id+'/status','GET',user))[1].offset,262144);const [s2,v2]=await put(262144,262144);assert.equal(s2,200);assert.equal(v2.status,'complete');assert.equal(stored,262145);assert.equal((await req('/api/uploads/'+id+'/chunk','PUT',other,{}))[0],403);assert.equal((await req('/api/admin/trash','POST',user,{id}))[0],403);
+ const hist=(await req('/api/uploads','GET',user))[1].uploads.find(x=>x.id===id);assert.equal(hist.status,'complete');assert.equal(hist.driveId,undefined);
+ }finally{globalThis.fetch=real}
+});
