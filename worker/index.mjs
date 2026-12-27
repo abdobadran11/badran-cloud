@@ -20,7 +20,75 @@ const owner=(u,x)=>{scope(u,x.org);if(u.role!=="admin"&&u.id!==x.member)fail(403
 const query=(obj)=>new URLSearchParams(obj).toString();
 const quote=s=>s.replaceAll("\\","\\\\").replaceAll("'","\\'");
 async function body(r){if(Number(r.headers.get("content-length")||0)>64*1024)fail(413,"طلب كبير");try{return await r.json()}catch{fail(400,"طلب غير صالح")}}
-async function auth(r,e){const t=r.headers.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];if(!t)fail(401,"سجل الدخول");const s=await row(e,"SELECT * FROM sessions WHERE hash=? AND expires>?",await hash(t),now());if(!s)fail(401,"انتهت الجلسة");if(s.role==="admin")return {role:"admin",id:"admin",name:"Abdo Badran",session:s.hash};const m=await row(e,"SELECT * FROM members WHERE id=? AND active=1",s.member);if(!m)fail(401,"الحساب متوقف");return {role:"member",id:m.id,org:m.org,name:m.name,session:s.hash}}
+const MEMBER_EXPIRY=253402300799000, hex64=s=>typeof s==="string"&&/^[a-f0-9]{64}$/.test(s);
+const stmt=(e,q,...a)=>e.DB.prepare(q).bind(...a);
+const batch=(e,statements)=>e.DB.batch(statements);
+function auditStmt(e,actor,action,target="",detail=""){
+ return stmt(e,"INSERT INTO audit_log(id,actor,action,target,detail,created) VALUES(?,?,?,?,?,?)",random(),actor,action,String(target),String(detail).slice(0,500),now());
+}
+async function audit(e,actor,action,target="",detail=""){await auditStmt(e,actor,action,target,detail).run()}
+function deviceLabel(r){
+ const ua=r.headers.get("user-agent")||"";
+ const platform=/iPhone|iPad|iPod/i.test(ua)?"iOS":/Android/i.test(ua)?"Android":/Windows/i.test(ua)?"Windows":/Macintosh|Mac OS/i.test(ua)?"macOS":/Linux/i.test(ua)?"Linux":"جهاز آخر";
+ const browser=/Edg/i.test(ua)?"Edge":/Firefox|FxiOS/i.test(ua)?"Firefox":/Chrome|CriOS/i.test(ua)?"Chrome":/Safari/i.test(ua)?"Safari":"متصفح";
+ return platform+" · "+browser;
+}
+async function touchDevice(e,r,s){
+ // Never recreate the credential itself. The admin can revoke it at any time.
+ const expiry=s.role==="member"?MEMBER_EXPIRY:s.expires;
+ const d=await row(e,"SELECT last_seen FROM device_sessions WHERE hash=?",s.hash);
+ if(!d||d.last_seen<now()-300000||s.expires!==expiry){
+  await batch(e,[
+   stmt(e,"UPDATE sessions SET expires=? WHERE hash=? AND expires>?",expiry,s.hash,now()),
+   stmt(e,"INSERT INTO device_sessions(hash,member,role,label,created,last_seen) SELECT hash,member,role,?,?,? FROM sessions WHERE hash=? AND expires>? ON CONFLICT(hash) DO UPDATE SET last_seen=excluded.last_seen",deviceLabel(r),now(),now(),s.hash,now())
+  ]);
+ }
+}
+function normalizedParts(parts){
+ if(!Array.isArray(parts)||!parts.length||parts.length>8)fail(400,"اختر مسار مجلد (1–8 مستويات)");
+ return parts.map(p=>clean(p,100));
+}
+const canonical=parts=>normalizedParts(parts).join(" / ");
+function pathAllowed(allowed,path){return !allowed.length||allowed.some(p=>path===p||path.startsWith(p+" / "))}
+async function policy(e,u){if(u.role==="admin")return {quotaBytes:null,allowedPaths:[]};const p=await row(e,"SELECT quota_bytes,allowed_paths FROM member_policies WHERE member=?",u.id);return {quotaBytes:p?.quota_bytes??null,allowedPaths:p?JSON.parse(p.allowed_paths):[]}}
+async function checkPath(e,u,path){const p=await policy(e,u);if(!pathAllowed(p.allowedPaths,path))fail(403,"هذا المجلد خارج صلاحيتك");return p}
+const STORAGE_STATUS="('starting','uploading','complete')";
+const sNum=v=>v==null?null:Number.isSafeInteger(Number(v))&&Number(v)>=0?Number(v):null;
+async function storageInfo(e){
+ if(!await driveConnected(e))fail(503,"لم يتم ربط Google Drive بعد");
+ let q;
+ if(bridgeEnabled(e)){const b=await bridgeCall(e,{action:"storage"});q=b.storageQuota}
+ else q=(await (await drive(e,"/about?fields=storageQuota")).json()).storageQuota;
+ if(!q||sNum(q.usage)===null)fail(502,"تعذر قراءة مساحة Google Drive");
+ const limit=sNum(q.limit),used=sNum(q.usage);
+ return {limit,used,driveUsed:sNum(q.usageInDrive),trash:sNum(q.usageInDriveTrash),remaining:limit===null?null:Math.max(0,limit-used),checkedAt:now()};
+}
+function intParam(v,fallback,min,max){if(v==null||v==="")return fallback;const n=Number(v);if(!Number.isSafeInteger(n)||n<min||n>max)fail(400,"معامل بحث غير صالح");return n}
+async function archive(e,u,url){
+ const where=[],args=[];
+ if(u.role!=="admin"){where.push("uploads.member=? AND uploads.org=?");args.push(u.id,u.org)}
+ const add=(s,v)=>{where.push(s);args.push(v)};
+ const q=(url.searchParams.get("q")||"").trim();if(q.length>200)fail(400,"بحث طويل");
+ if(q){const like="%"+q.replaceAll("!","!!").replaceAll("%","!%").replaceAll("_","!_")+"%";where.push("(uploads.name LIKE ? ESCAPE '!' OR uploads.folder LIKE ? ESCAPE '!'"+(u.role==="admin"?" OR COALESCE(members.name,'Abdo Badran') LIKE ? ESCAPE '!'":"")+")");args.push(like,like);if(u.role==="admin")args.push(like)}
+ const org=url.searchParams.get("org");if(org){scope(u,org);add("uploads.org=?",org)}
+ const member=url.searchParams.get("member");if(member){admin(u);add("uploads.member=?",member)}
+ const status=url.searchParams.get("status");if(status){if(!["complete","uploading","starting","expired","trashed"].includes(status))fail(400,"حالة غير صالحة");add("uploads.status=?",status)}
+ for(const [k,op] of [["from",">="],["to","<="]]){if(url.searchParams.has(k))add("uploads.created"+op+"?",intParam(url.searchParams.get(k),0,0,MEMBER_EXPIRY))}
+ const limit=intParam(url.searchParams.get("limit"),300,1,300),offset=intParam(url.searchParams.get("offset"),0,0,100000);
+ const clause=where.length?" WHERE "+where.join(" AND "):"";
+ const from=" FROM uploads JOIN orgs ON orgs.id=uploads.org LEFT JOIN members ON members.id=uploads.member";
+ const data=await rows(e,"SELECT uploads.*,COALESCE(members.name,'Abdo Badran') AS uploader,orgs.name AS organization"+from+clause+" ORDER BY uploads.created DESC,uploads.id DESC LIMIT ? OFFSET ?",...args,limit+1,offset);
+ return {uploads:data.slice(0,limit).map(x=>({...safe(x),...(u.role==="admin"?{uploader:x.uploader,organization:x.organization,driveId:x.drive_id}: {})})),nextOffset:data.length>limit?offset+limit:null};
+}
+async function stats(e){
+ const total=await row(e,"SELECT COUNT(*) AS files,COALESCE(SUM(size),0) AS bytes FROM uploads WHERE status='complete'");
+ const byMember=await rows(e,"SELECT m.id,m.name,m.active,o.name AS organization,p.quota_bytes AS quotaBytes,COALESCE(SUM(CASE WHEN x.status='complete' THEN 1 ELSE 0 END),0) AS files,COALESCE(SUM(CASE WHEN x.status='complete' THEN x.size ELSE 0 END),0) AS bytes,COALESCE(SUM(CASE WHEN x.status IN ('starting','uploading','complete') THEN x.size ELSE 0 END),0) AS reservedBytes FROM members m JOIN orgs o ON o.id=m.org LEFT JOIN member_policies p ON p.member=m.id LEFT JOIN uploads x ON x.member=m.id GROUP BY m.id ORDER BY m.name LIMIT 500");
+ const pending=await row(e,"SELECT COUNT(*) AS files,COALESCE(SUM(size),0) AS bytes FROM uploads WHERE status IN ('starting','uploading')");
+ return {total,byMember,pending};
+}
+async function completeUpload(e,x,id){const changed=await run(e,"UPDATE uploads SET offset=size,status='complete',drive_id=?,session=NULL,updated=? WHERE id=? AND status='uploading'",id,now(),x.id);if(!changed.meta.changes){const current=await row(e,"SELECT status,drive_id FROM uploads WHERE id=?",x.id);if(current?.status!=="complete"||current.drive_id!==id)fail(409,"تغيرت حالة الملف")}return {id:x.id,offset:x.size,status:"complete"}}
+
+async function auth(r,e){const t=r.headers.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];if(!t)fail(401,"سجل الدخول");const s=await row(e,"SELECT * FROM sessions WHERE hash=? AND expires>?",await hash(t),now());if(!s)fail(401,"انتهت الجلسة");if(s.role==="admin"){await touchDevice(e,r,s);return {role:"admin",id:"admin",name:"Abdo Badran",session:s.hash}};const m=await row(e,"SELECT * FROM members WHERE id=? AND active=1",s.member);if(!m)fail(401,"الحساب متوقف");await touchDevice(e,r,s);return {role:"member",id:m.id,org:m.org,name:m.name,session:s.hash}}
 async function token(e){const stored=await getCfg(e,"refresh");if(!stored)fail(503,"لم يتم ربط Google Drive بعد");const cache=await getCfg(e,"access");if(cache){try{const a=JSON.parse(await decrypt(e,cache));if(a.expires>now()+60000)return a.token}catch{}}
  const r=await fetch(TOKEN,{method:"POST",body:new URLSearchParams({client_id:e.GOOGLE_CLIENT_ID,client_secret:e.GOOGLE_CLIENT_SECRET,refresh_token:await decrypt(e,stored),grant_type:"refresh_token"})});if(!r.ok)fail(503,"تعذر تجديد Google Drive؛ راجع ربط الحساب");const a=await r.json();await setCfg(e,"access",await encrypt(e,JSON.stringify({token:a.access_token,expires:now()+a.expires_in*1000})));return a.access_token}
 const bridgeEnabled=e=>!!(e.DRIVE_BRIDGE_URL&&e.DRIVE_BRIDGE_KEY);
@@ -61,32 +129,123 @@ async function uploadInfo(e,u,id){const x=await row(e,"SELECT * FROM uploads WHE
 const safe=x=>({id:x.id,name:x.name,folder:x.folder,size:x.size,offset:x.offset,status:x.status,created:x.created});
 function sessionURL(s){const u=new URL(s);if(u.origin!=="https://www.googleapis.com"||u.pathname!=="/upload/drive/v3/files")fail(502,"جلسة رفع غير صالحة");return u.href}
 async function recordResult(e,x,r){if(r.status===308){const match=r.headers.get("range")?.match(/^bytes=0-(\d+)$/i);const offset=match?Number(match[1])+1:0;if(!Number.isSafeInteger(offset)||offset<0||offset>x.size)fail(502,"استجابة رفع غير صالحة");await run(e,"UPDATE uploads SET offset=?,updated=? WHERE id=? AND status='uploading'",offset,now(),x.id);return {id:x.id,offset,status:"uploading"}}
- if(r.ok){const f=await r.json();if(!f.id)fail(502,"لم يؤكد Google الملف");await run(e,"UPDATE uploads SET offset=size,status='complete',drive_id=?,session=NULL,updated=? WHERE id=?",f.id,now(),x.id);return {id:x.id,offset:x.size,status:"complete"}}
- if(r.status===404||r.status===410){const result=await (await drive(e,"/files?"+query({q:"trashed = false and appProperties has { key='uploadId' and value='"+quote(x.id)+"' }",fields:"files(id,size),nextPageToken",pageSize:"10"}))).json();const found=result.files?.find(a=>Number(a.size)===x.size);if(found){await run(e,"UPDATE uploads SET offset=size,status='complete',drive_id=?,session=NULL,updated=? WHERE id=?",found.id,now(),x.id);return {id:x.id,offset:x.size,status:"complete"}}await run(e,"UPDATE uploads SET status='expired',session=NULL,updated=? WHERE id=?",now(),x.id);fail(410,"انتهت جلسة الرفع؛ ابدأ من جديد")}
+ if(r.ok){const f=await r.json();if(!f.id)fail(502,"لم يؤكد Google الملف");return completeUpload(e,x,f.id)}
+ if(r.status===404||r.status===410){const result=await (await drive(e,"/files?"+query({q:"trashed = false and appProperties has { key='uploadId' and value='"+quote(x.id)+"' }",fields:"files(id,size),nextPageToken",pageSize:"10"}))).json();const found=result.files?.find(a=>Number(a.size)===x.size);if(found){return completeUpload(e,x,found.id)}await run(e,"UPDATE uploads SET status='expired',session=NULL,updated=? WHERE id=?",now(),x.id);fail(410,"انتهت جلسة الرفع؛ ابدأ من جديد")}
  fail(r.status===429?429:502,"الرفع غير مؤكد؛ حاول الاستكمال")}
-async function probe(e,x){if(x.status==="complete")return safe(x);if(x.status!=="uploading"||!x.session)fail(409,"جلسة الرفع غير جاهزة");const r=await fetch(sessionURL(await decrypt(e,x.session)),{method:"PUT",redirect:"manual",headers:{"Content-Range":"bytes */"+x.size,"Content-Length":"0"}});return recordResult(e,x,r)}
+async function probe(e,x){if(x.status==="complete")return safe(x);if(x.status==="expired"||x.status==="trashed")fail(410,"انتهت جلسة الرفع");if(x.status!=="uploading"||!x.session)fail(409,"جلسة الرفع غير جاهزة");const r=await fetch(sessionURL(await decrypt(e,x.session)),{method:"PUT",redirect:"manual",headers:{"Content-Range":"bytes */"+x.size,"Content-Length":"0"}});return recordResult(e,x,r)}
+async function createUpload(r,e,u){
+ const b=await body(r);scope(u,b.org);
+ const o=await row(e,"SELECT * FROM orgs WHERE id=?",b.org);if(!o)fail(404,"المؤسسة غير موجودة");
+ const name=clean(b.name,250),path=canonical(b.parts);
+ if(!Number.isSafeInteger(b.size)||b.size<1||b.size>MAX)fail(400,"حجم الملف يجب أن يكون بين 1 بايت و2 جيجابايت");
+ if(b.fingerprint!=null&&!hex64(b.fingerprint))fail(400,"بصمة غير صالحة");
+ if(b.requestKey!=null&&!hex64(b.requestKey))fail(400,"معرف الطلب غير صالح");
+ const fp=b.fingerprint||null,rk=b.requestKey||null;
+ const pol=await checkPath(e,u,path);
+ if(!await driveConnected(e))fail(503,"لم يتم ربط Google Drive بعد");
+ // A 'starting' row never exposes a session; release abandoned reservations only.
+ await run(e,"UPDATE uploads SET status='expired',updated=? WHERE status='starting' AND updated<?",now(),now()-900000);
+ if(rk){
+  const prior=await row(e,"SELECT x.*,m.fingerprint FROM uploads x JOIN upload_meta m ON m.id=x.id WHERE m.member=? AND m.request_key=?",u.id,rk);
+  if(prior){
+   if(prior.org!==o.id||prior.name!==name||prior.folder!==path||prior.size!==b.size||prior.fingerprint!==fp)fail(409,"طلب الرفع مختلف");
+   if(prior.status==="expired"||prior.status==="trashed")fail(410,"انتهت جلسة الرفع؛ ابدأ من جديد");
+   if(prior.status==="starting")fail(409,"يتم تجهيز الرفع، حاول مرة أخرى");
+   if(prior.status==="uploading"||prior.status==="complete")return j({...safe(prior),chunkSize:CHUNK},200);
+  }
+ }
+ // Authorize and reserve in one D1 transaction, before creating any Drive upload session.
+ const mime=/^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(b.mime||"")&&b.mime.length<=100?b.mime:"application/octet-stream";
+ const id=random(),t=now();
+ const reservation=await batch(e,[
+  stmt(e,`INSERT INTO uploads(id,org,member,folder,name,mime,size,status,created,updated)
+   SELECT ?,?,?,?,?,?,?,'starting',?,?
+   WHERE (?='admin' OR (EXISTS(SELECT 1 FROM members WHERE id=? AND active=1 AND org=?)
+    AND COALESCE((SELECT allowed_paths FROM member_policies WHERE member=?),'[]')=?
+    AND COALESCE((SELECT quota_bytes FROM member_policies WHERE member=?),9007199254740991)
+      >= ?+COALESCE((SELECT SUM(size) FROM uploads WHERE member=? AND status IN ${STORAGE_STATUS}),0)))
+   AND (? IS NULL OR NOT EXISTS(SELECT 1 FROM uploads x JOIN upload_meta m ON x.id=m.id WHERE x.org=? AND x.folder=? AND m.fingerprint=? AND x.status IN ${STORAGE_STATUS}))
+   AND (? IS NULL OR NOT EXISTS(SELECT 1 FROM upload_meta WHERE member=? AND request_key=?))`,
+   id,o.id,u.id,path,name,mime,b.size,t,t,u.role,u.id,o.id,u.id,JSON.stringify(pol.allowedPaths),u.id,b.size,u.id,fp,o.id,path,fp,rk,u.id,rk),
+  stmt(e,"INSERT INTO upload_meta(id,member,request_key,fingerprint) SELECT id,member,?,? FROM uploads WHERE id=?",rk,fp,id)
+ ]);
+ if(!reservation[0].meta.changes){
+  if(rk&&await row(e,"SELECT id FROM upload_meta WHERE member=? AND request_key=?",u.id,rk))fail(409,"يتم تجهيز الرفع، حاول مرة أخرى");
+  if(fp){const dup=await row(e,`SELECT x.status FROM uploads x JOIN upload_meta m ON m.id=x.id WHERE x.org=? AND x.folder=? AND m.fingerprint=? AND x.status IN ${STORAGE_STATUS} ORDER BY CASE WHEN x.status='complete' THEN 0 ELSE 1 END LIMIT 1`,o.id,path,fp);if(dup?.status==="complete")return j({duplicate:true,status:"duplicate",offset:b.size},200);if(dup)fail(409,"يوجد رفع مماثل قيد التنفيذ؛ حاول مرة أخرى")}
+  if(u.role!=="admin"){await checkPath(e,u,path);if(!await row(e,"SELECT id FROM members WHERE id=? AND active=1",u.id))fail(401,"الحساب متوقف");fail(413,"تم تجاوز مساحة الرفع المخصصة للعضو")}
+  fail(409,"تعذر حجز الرفع؛ حاول مرة أخرى");
+ }
+ try{
+  const f=await resolveFolder(e,o,b.parts);
+  const result=await drive(e,UP+"?uploadType=resumable&fields=id,size",{method:"POST",headers:{"Content-Type":"application/json; charset=UTF-8","X-Upload-Content-Length":String(b.size),"X-Upload-Content-Type":mime},body:JSON.stringify({name,parents:[f.id],appProperties:{uploadId:id,organization:o.id,uploader:u.id}})});
+  const loc=result.headers.get("location");if(!loc)fail(502,"لم يتم إنشاء جلسة رفع");
+  const changed=await run(e,"UPDATE uploads SET session=?,status='uploading',updated=? WHERE id=? AND status='starting'",await encrypt(e,sessionURL(loc)),now(),id);
+  if(!changed.meta.changes)fail(410,"انتهت جلسة الرفع؛ ابدأ من جديد");
+  if(u.role==="admin")await audit(e,u.id,"upload_start",id,name);
+  return j({id,offset:0,status:"uploading",chunkSize:CHUNK},201);
+ }catch(err){
+  // The session has not been exposed yet; remove only the unused reservation.
+  await batch(e,[stmt(e,"DELETE FROM upload_meta WHERE id=? AND EXISTS(SELECT 1 FROM uploads WHERE id=? AND status='starting')",id,id),stmt(e,"DELETE FROM uploads WHERE id=? AND status='starting'",id)]);
+  throw err;
+ }
+}
+
 async function route(r,e){const url=new URL(r.url),p=url.pathname.replace(/\/$/,"")||"/",m=r.method;
- if(p==="/health"&&m==="GET")return j({ok:true,version:"0.1.1",driveConnected:await driveConnected(e)});
+ if(p==="/health"&&m==="GET")return j({ok:true,version:"2.0.0",driveConnected:await driveConnected(e)});
  if(p==="/oauth/callback"&&m==="GET"){const state=url.searchParams.get("state"),code=url.searchParams.get("code");if(!state||!code||state.length!==64)fail(400,"لم يكتمل التفويض");const consumed=await run(e,"DELETE FROM oauth_states WHERE hash=? AND expires>?",await hash(state),now());if(!consumed.meta.changes)fail(403,"طلب التفويض منتهي أو غير صالح");if(await getCfg(e,"refresh"))fail(409,"تم الربط مسبقًا");const result=await fetch(TOKEN,{method:"POST",body:new URLSearchParams({code,client_id:e.GOOGLE_CLIENT_ID,client_secret:e.GOOGLE_CLIENT_SECRET,redirect_uri:url.origin+"/oauth/callback",grant_type:"authorization_code"})});if(!result.ok)fail(502,"تعذر تفويض Google");const a=await result.json();if(!a.refresh_token||!(a.scope||"").includes("https://www.googleapis.com/auth/drive.file"))fail(400,"لم يُمنح تفويض تخزين مستمر");if(!e.STORAGE_EMAIL)fail(503,"لم يتم تحديد حساب الأرشيف المتوقع");const info=await fetch(DRIVE+"/about?fields=user(emailAddress)",{headers:{Authorization:"Bearer "+a.access_token}});if(!info.ok)fail(502,"تعذر التحقق من حساب Google");const profile=await info.json();if(profile.user?.emailAddress?.toLowerCase()!==e.STORAGE_EMAIL.trim().toLowerCase())fail(403,"اختر حساب الأرشيف المعتمد");await setCfg(e,"refresh",await encrypt(e,a.refresh_token));return Response.redirect(e.APP_URL+"?drive=connected",303)}
- if(p==="/api/login"&&m==="POST"){const b=await body(r),code=String(b.code||"").trim();if(code.length<24||code.length>128)fail(401,"رمز الدخول غير صحيح");const h=await hash(code);let s;if(e.ADMIN_CODE&&e.ADMIN_CODE.length>=24&&same(h,await hash(e.ADMIN_CODE)))s={role:"admin",id:"admin"};else{const a=await row(e,"SELECT id FROM members WHERE code_hash=? AND active=1",h);if(!a)fail(401,"رمز الدخول غير صحيح");s={role:"member",id:a.id}}const t=random();await run(e,"INSERT INTO sessions(hash,member,role,expires) VALUES(?,?,?,?)",await hash(t),s.id,s.role,now()+7*86400000);return j({token:t,role:s.role})}
+ if(p==="/api/login"&&m==="POST"){const b=await body(r),code=String(b.code||"").trim();if(code.length<24||code.length>128)fail(401,"رمز الدخول غير صحيح");const h=await hash(code);let s;if(e.ADMIN_CODE&&e.ADMIN_CODE.length>=24&&same(h,await hash(e.ADMIN_CODE)))s={role:"admin",id:"admin"};else{const a=await row(e,"SELECT id FROM members WHERE code_hash=? AND active=1",h);if(!a)fail(401,"رمز الدخول غير صحيح");s={role:"member",id:a.id}}const t=random(),h2=await hash(t),expiry=s.role==="member"?MEMBER_EXPIRY:now()+7*86400000;const result=await batch(e,[stmt(e,"INSERT INTO sessions(hash,member,role,expires) SELECT ?,?,?,? WHERE ?='admin' OR EXISTS(SELECT 1 FROM members WHERE id=? AND active=1 AND code_hash=?)",h2,s.id,s.role,expiry,s.role,s.id,h),stmt(e,"INSERT INTO device_sessions(hash,member,role,label,created,last_seen) SELECT hash,member,role,?,?,? FROM sessions WHERE hash=?",deviceLabel(r),now(),now(),h2)]);if(!result[0].meta.changes)fail(401,"الحساب متوقف");await audit(e,s.id,"login",s.id,s.role);return j({token:t,role:s.role,persistent:s.role==="member"})}
  const u=await auth(r,e);
- if(p==="/api/logout"&&m==="POST"){await run(e,"DELETE FROM sessions WHERE hash=?",u.session);return j({ok:true})}
- if(p==="/api/me"&&m==="GET"){const orgs=u.role==="admin"?await rows(e,"SELECT id,name FROM orgs ORDER BY name"):await rows(e,"SELECT id,name FROM orgs WHERE id=?",u.org);return j({user:{id:u.id,name:u.name,role:u.role,org:u.org},orgs,driveConnected:await driveConnected(e)})}
- if(p==="/api/admin/oauth"&&m==="POST"){admin(u);if(bridgeEnabled(e)){const b=await bridgeCall(e,{action:"health"});if(!e.STORAGE_EMAIL||b.email?.toLowerCase()!==e.STORAGE_EMAIL.trim().toLowerCase())fail(403,"حساب الأرشيف غير صحيح");await setCfg(e,"bridge_ready",await hash(e.DRIVE_BRIDGE_URL+"|"+e.STORAGE_EMAIL+"|"+e.DRIVE_BRIDGE_KEY));return j({connected:true})}if(await getCfg(e,"refresh"))fail(409,"تم الربط بالفعل");if(!e.GOOGLE_CLIENT_ID||!e.GOOGLE_CLIENT_SECRET||!e.DATA_KEY||!e.STORAGE_EMAIL)fail(503,"أكمل إعداد مفاتيح Google في Cloudflare");const state=random();await run(e,"INSERT INTO oauth_states(hash,expires) VALUES(?,?)",await hash(state),now()+600000);return j({url:"https://accounts.google.com/o/oauth2/v2/auth?"+query({client_id:e.GOOGLE_CLIENT_ID,redirect_uri:url.origin+"/oauth/callback",response_type:"code",scope:"https://www.googleapis.com/auth/drive.file",access_type:"offline",prompt:"consent",state})})}
- if(p==="/api/admin/orgs"&&m==="POST"){admin(u);const b=await body(r),id=random(),name=clean(b.name,100);await run(e,"INSERT INTO orgs(id,name) VALUES(?,?)",id,name);return j({id,name},201)}
- if(p==="/api/admin/members"&&m==="GET"){admin(u);return j({members:await rows(e,"SELECT members.id,members.name,members.org,members.active,orgs.name AS organization FROM members JOIN orgs ON orgs.id=members.org ORDER BY created DESC LIMIT 500")})}
- if(p==="/api/admin/members"&&m==="POST"){admin(u);const b=await body(r),org=await row(e,"SELECT id FROM orgs WHERE id=?",b.org);if(!org)fail(404,"المؤسسة غير موجودة");const code=random(),id=random(),name=clean(b.name,100);await run(e,"INSERT INTO members(id,org,name,code_hash,created) VALUES(?,?,?,?,?)",id,org.id,name,await hash(code),now());return j({id,name,code},201)}
- if(p.startsWith("/api/admin/members/")&&m==="PATCH"){admin(u);const id=p.split("/").pop(),b=await body(r);if(typeof b.active!=="boolean")fail(400,"حالة غير صالحة");await run(e,"UPDATE members SET active=? WHERE id=?",b.active?1:0,id);if(!b.active)await run(e,"DELETE FROM sessions WHERE member=?",id);return j({ok:true})}
- if(p==="/api/folders"&&m==="GET"){const org=url.searchParams.get("org");scope(u,org);const o=await row(e,"SELECT * FROM orgs WHERE id=?",org);if(!o)fail(404,"المؤسسة غير موجودة");const list=await rows(e,"SELECT name,parent,drive_id FROM folders WHERE org=? AND drive_id IS NOT NULL ORDER BY created LIMIT 2000",org);const paths=new Map([[o.root,""]]);for(let i=0;i<8;i++)for(const f of list)if(paths.has(f.parent))paths.set(f.drive_id,[paths.get(f.parent),f.name].filter(Boolean).join(" / "));return j({paths:[...paths.values()].filter(Boolean).sort()})}
- if(p==="/api/folders"&&m==="POST"){const b=await body(r);scope(u,b.org);const o=await row(e,"SELECT * FROM orgs WHERE id=?",b.org);if(!o)fail(404,"المؤسسة غير موجودة");const f=await resolveFolder(e,o,b.parts);return j({path:f.path},201)}
- if(p==="/api/uploads"&&m==="GET"){const data=u.role==="admin"?await rows(e,"SELECT uploads.*,COALESCE(members.name,'Abdo Badran') AS uploader,orgs.name AS organization FROM uploads JOIN orgs ON orgs.id=uploads.org LEFT JOIN members ON members.id=uploads.member ORDER BY uploads.created DESC LIMIT 300"):await rows(e,"SELECT * FROM uploads WHERE member=? AND org=? ORDER BY created DESC LIMIT 300",u.id,u.org);return j({uploads:data.map(x=>({...safe(x),...(u.role==="admin"?{uploader:x.uploader,organization:x.organization,driveId:x.drive_id}: {})}))})}
- if(p==="/api/uploads"&&m==="POST"){const b=await body(r);scope(u,b.org);const o=await row(e,"SELECT * FROM orgs WHERE id=?",b.org);if(!o)fail(404,"المؤسسة غير موجودة");const name=clean(b.name,250);if(!Number.isSafeInteger(b.size)||b.size<1||b.size>MAX)fail(400,"حجم الملف يجب أن يكون بين 1 بايت و2 جيجابايت");const mime=/^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(b.mime||"")?b.mime:"application/octet-stream";const f=await resolveFolder(e,o,b.parts),id=random();
- // Never target an existing Drive file: POST creates independent files.
- const result=await drive(e,UP+"?uploadType=resumable&fields=id,size",{method:"POST",headers:{"Content-Type":"application/json; charset=UTF-8","X-Upload-Content-Length":String(b.size),"X-Upload-Content-Type":mime},body:JSON.stringify({name,parents:[f.id],appProperties:{uploadId:id,organization:o.id,uploader:u.id}})});const loc=result.headers.get("location");if(!loc)fail(502,"لم يتم إنشاء جلسة رفع");
- await run(e,"INSERT INTO uploads(id,org,member,folder,name,mime,size,session,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)",id,o.id,u.id,f.path,name,mime,b.size,await encrypt(e,sessionURL(loc)),"uploading",now(),now());return j({id,offset:0,status:"uploading",chunkSize:CHUNK},201)}
+ if(p==="/api/logout"&&m==="POST"){await batch(e,[stmt(e,"DELETE FROM sessions WHERE hash=?",u.session),stmt(e,"DELETE FROM device_sessions WHERE hash=?",u.session),auditStmt(e,u.id,"logout",u.id)]);return j({ok:true})}
+ if(p==="/api/me"&&m==="GET"){const orgs=u.role==="admin"?await rows(e,"SELECT id,name FROM orgs ORDER BY name"):await rows(e,"SELECT id,name FROM orgs WHERE id=?",u.org);return j({user:{id:u.id,name:u.name,role:u.role,org:u.org},orgs,driveConnected:await driveConnected(e),policy:await policy(e,u),persistent:u.role==="member"})}
+ if(p==="/api/admin/oauth"&&m==="POST"){admin(u);if(bridgeEnabled(e)){const b=await bridgeCall(e,{action:"health"});if(!e.STORAGE_EMAIL||b.email?.toLowerCase()!==e.STORAGE_EMAIL.trim().toLowerCase())fail(403,"حساب الأرشيف غير صحيح");await setCfg(e,"bridge_ready",await hash(e.DRIVE_BRIDGE_URL+"|"+e.STORAGE_EMAIL+"|"+e.DRIVE_BRIDGE_KEY));await audit(e,u.id,"drive_connect","archive","Google Drive");return j({connected:true})}if(await getCfg(e,"refresh"))fail(409,"تم الربط بالفعل");if(!e.GOOGLE_CLIENT_ID||!e.GOOGLE_CLIENT_SECRET||!e.DATA_KEY||!e.STORAGE_EMAIL)fail(503,"أكمل إعداد مفاتيح Google في Cloudflare");const state=random();await run(e,"INSERT INTO oauth_states(hash,expires) VALUES(?,?)",await hash(state),now()+600000);return j({url:"https://accounts.google.com/o/oauth2/v2/auth?"+query({client_id:e.GOOGLE_CLIENT_ID,redirect_uri:url.origin+"/oauth/callback",response_type:"code",scope:"https://www.googleapis.com/auth/drive.file",access_type:"offline",prompt:"consent",state})})}
+ if(p==="/api/admin/orgs"&&m==="POST"){admin(u);const b=await body(r),id=random(),name=clean(b.name,100);await batch(e,[stmt(e,"INSERT INTO orgs(id,name) VALUES(?,?)",id,name),auditStmt(e,u.id,"org_create",id,name)]);return j({id,name},201)}
+ if(p==="/api/admin/members"&&m==="GET"){admin(u);return j({members:await rows(e,"SELECT members.id,members.name,members.org,members.active,orgs.name AS organization,member_policies.quota_bytes AS quotaBytes,member_policies.allowed_paths FROM members JOIN orgs ON orgs.id=members.org LEFT JOIN member_policies ON member_policies.member=members.id ORDER BY members.created DESC LIMIT 500")})}
+ if(p==="/api/admin/members"&&m==="POST"){admin(u);const b=await body(r),org=await row(e,"SELECT id FROM orgs WHERE id=?",b.org);if(!org)fail(404,"المؤسسة غير موجودة");const code=random(),id=random(),name=clean(b.name,100);await batch(e,[stmt(e,"INSERT INTO members(id,org,name,code_hash,created) VALUES(?,?,?,?,?)",id,org.id,name,await hash(code),now()),auditStmt(e,u.id,"member_create",id,name)]);return j({id,name,code},201)}
+ if(/^\/api\/admin\/members\/[a-f0-9]{64}$/.test(p)&&m==="PATCH"){admin(u);const id=p.split("/").pop(),b=await body(r);if(typeof b.active!=="boolean")fail(400,"حالة غير صالحة");if(!await row(e,"SELECT id FROM members WHERE id=?",id))fail(404,"العضو غير موجود");const changes=[stmt(e,"UPDATE members SET active=? WHERE id=?",b.active?1:0,id),auditStmt(e,u.id,b.active?"member_enable":"member_disable",id)];if(!b.active)changes.push(stmt(e,"DELETE FROM sessions WHERE member=?",id),stmt(e,"DELETE FROM device_sessions WHERE member=?",id));await batch(e,changes);return j({ok:true})}
+ if(p==="/api/admin/devices"&&m==="GET"){
+  admin(u);const id=url.searchParams.get("member"),args=[now()];
+  const extra=id?" AND d.member=?":"";if(id)args.push(id);
+  const devices=await rows(e,"SELECT d.hash AS id,d.member,d.label,d.created,d.last_seen AS lastSeen,COALESCE(m.name,'Abdo Badran') AS name,d.role FROM device_sessions d JOIN sessions s ON s.hash=d.hash LEFT JOIN members m ON m.id=d.member WHERE s.expires>?"+extra+" ORDER BY d.last_seen DESC LIMIT 500",...args);
+  return j({devices:devices.map(d=>({...d,current:d.id===u.session}))});
+ }
+ if(/^\/api\/admin\/devices\/[a-f0-9]{64}$/.test(p)&&m==="DELETE"){
+  admin(u);const id=p.split("/").pop();if(id===u.session)fail(400,"استخدم تسجيل الخروج لجهازك الحالي");
+  const d=await row(e,"SELECT member FROM sessions WHERE hash=?",id);if(!d)fail(404,"الجهاز غير موجود");
+  await batch(e,[stmt(e,"DELETE FROM sessions WHERE hash=?",id),stmt(e,"DELETE FROM device_sessions WHERE hash=?",id),auditStmt(e,u.id,"device_revoke",d.member,id.slice(0,12))]);return j({ok:true});
+ }
+ if(/^\/api\/admin\/members\/[a-f0-9]{64}\/policy$/.test(p)&&m==="PUT"){
+  admin(u);const id=p.split("/")[4],b=await body(r);
+  if(!await row(e,"SELECT id FROM members WHERE id=?",id))fail(404,"العضو غير موجود");
+  if(b.quotaBytes!==null&&(!Number.isSafeInteger(b.quotaBytes)||b.quotaBytes<0||b.quotaBytes>100*1024**4))fail(400,"المساحة غير صالحة");
+  if(!Array.isArray(b.allowedPaths)||b.allowedPaths.length>50)fail(400,"حدد حتى 50 مسارًا");
+  const paths=[...new Set(b.allowedPaths.map(x=>{if(typeof x!=="string")fail(400,"مجلد غير صالح");return canonical(x.split("/"))}))];
+  await batch(e,[stmt(e,"INSERT INTO member_policies(member,quota_bytes,allowed_paths,updated) VALUES(?,?,?,?) ON CONFLICT(member) DO UPDATE SET quota_bytes=excluded.quota_bytes,allowed_paths=excluded.allowed_paths,updated=excluded.updated",id,b.quotaBytes,JSON.stringify(paths),now()),auditStmt(e,u.id,"policy_update",id,JSON.stringify({quotaBytes:b.quotaBytes,allowedPaths:paths}))]);return j({quotaBytes:b.quotaBytes,allowedPaths:paths});
+ }
+ if(p==="/api/admin/stats"&&m==="GET"){admin(u);return j(await stats(e))}
+ if(p==="/api/admin/storage"&&m==="GET"){admin(u);return j(await storageInfo(e))}
+ if(p==="/api/admin/audit"&&m==="GET"){
+  admin(u);const limit=intParam(url.searchParams.get("limit"),100,1,300),offset=intParam(url.searchParams.get("offset"),0,0,100000);
+  const data=await rows(e,"SELECT a.id,a.actor,a.action,a.target,a.detail,a.created,COALESCE(m.name,CASE WHEN a.actor='admin' THEN 'Abdo Badran' ELSE a.actor END) AS actorName FROM audit_log a LEFT JOIN members m ON m.id=a.actor ORDER BY a.created DESC,a.id DESC LIMIT ? OFFSET ?",limit+1,offset);
+  return j({events:data.slice(0,limit),nextOffset:data.length>limit?offset+limit:null});
+ }
+ if(p==="/api/admin/notifications"&&m==="GET"){
+  admin(u);const since=Number(await getCfg(e,"notifications_seen")||0),through=now();
+  const count=await row(e,"SELECT COUNT(*) AS count FROM uploads WHERE status='complete' AND updated>? AND updated<=?",since,through);
+  const items=await rows(e,"SELECT x.id,x.name,x.folder,x.size,x.updated,COALESCE(m.name,'Abdo Badran') AS uploader FROM uploads x LEFT JOIN members m ON m.id=x.member WHERE x.status='complete' AND x.updated>? AND x.updated<=? ORDER BY x.updated DESC LIMIT 30",since,through);
+  return j({count:count.count,items,through});
+ }
+ if(p==="/api/admin/notifications/read"&&m==="POST"){
+  admin(u);const b=await body(r);if(!Number.isSafeInteger(b.through)||b.through<0||b.through>now())fail(400,"تاريخ غير صالح");
+  await run(e,"INSERT INTO config(key,value) VALUES('notifications_seen',?) ON CONFLICT(key) DO UPDATE SET value=CAST(MAX(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)",String(b.through));return j({ok:true});
+ }
+
+ if(p==="/api/folders"&&m==="GET"){const org=url.searchParams.get("org");scope(u,org);const o=await row(e,"SELECT * FROM orgs WHERE id=?",org);if(!o)fail(404,"المؤسسة غير موجودة");const list=await rows(e,"SELECT name,parent,drive_id FROM folders WHERE org=? AND drive_id IS NOT NULL ORDER BY created LIMIT 2000",org);const paths=new Map([[o.root,""]]);for(let i=0;i<8;i++)for(const f of list)if(paths.has(f.parent))paths.set(f.drive_id,[paths.get(f.parent),f.name].filter(Boolean).join(" / "));const pol=await policy(e,u);return j({paths:[...paths.values()].filter(p=>p&&pathAllowed(pol.allowedPaths,p)).sort(),allowedPaths:pol.allowedPaths})}
+ if(p==="/api/folders"&&m==="POST"){const b=await body(r);scope(u,b.org);const o=await row(e,"SELECT * FROM orgs WHERE id=?",b.org);if(!o)fail(404,"المؤسسة غير موجودة");await checkPath(e,u,canonical(b.parts));const f=await resolveFolder(e,o,b.parts);if(u.role==="admin")await audit(e,u.id,"folder_create",o.id,f.path);return j({path:f.path},201)}
+ if(p==="/api/uploads"&&m==="GET")return j(await archive(e,u,url));
+ if(p==="/api/uploads"&&m==="POST")return createUpload(r,e,u);
  const match=p.match(/^\/api\/uploads\/([a-f0-9]{64})(?:\/(chunk|status))?$/);
- if(match){const x=await uploadInfo(e,u,match[1]);if(match[2]==="status"&&m==="GET")return j(await probe(e,x));if(match[2]==="chunk"&&m==="PUT"){if(x.status!=="uploading"||!x.session)fail(409,"الرفع غير متاح");const range=r.headers.get("content-range")?.match(/^bytes (\d+)-(\d+)\/(\d+)$/);if(!range)fail(400,"نطاق غير صالح");const [start,end,total]=range.slice(1).map(Number),len=end-start+1;if(![start,end,total].every(Number.isSafeInteger)||start!==x.offset||end>=x.size||total!==x.size||len<=0||len>CHUNK||(end+1<total&&len%(256*1024)!==0))fail(409,"راجع موضع الاستكمال");const actual=Number(r.headers.get("content-length"));if(!r.body||actual!==len)fail(400,"طول غير صالح");const bytes=await r.arrayBuffer();if(bytes.byteLength!==len)fail(400,"الطول الفعلي غير صحيح");const result=await fetch(sessionURL(await decrypt(e,x.session)),{method:"PUT",redirect:"manual",headers:{"Content-Type":x.mime,"Content-Length":String(len),"Content-Range":r.headers.get("content-range")},body:bytes});return j(await recordResult(e,x,result))}}
- if(p==="/api/admin/trash"&&m==="POST"){admin(u);const b=await body(r),x=await row(e,"SELECT * FROM uploads WHERE id=? AND status='complete'",b.id);if(!x?.drive_id)fail(404,"الملف غير موجود");await drive(e,"/files/"+encodeURIComponent(x.drive_id),{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({trashed:true})});await run(e,"UPDATE uploads SET status='trashed',updated=? WHERE id=?",now(),x.id);return j({ok:true})}
+ if(match){const x=await uploadInfo(e,u,match[1]);if(x.status==="uploading")await checkPath(e,u,x.folder);if(match[2]==="status"&&m==="GET")return j(await probe(e,x));if(match[2]==="chunk"&&m==="PUT"){if(x.status!=="uploading"||!x.session)fail(409,"الرفع غير متاح");const range=r.headers.get("content-range")?.match(/^bytes (\d+)-(\d+)\/(\d+)$/);if(!range)fail(400,"نطاق غير صالح");const [start,end,total]=range.slice(1).map(Number),len=end-start+1;if(![start,end,total].every(Number.isSafeInteger)||start!==x.offset||end>=x.size||total!==x.size||len<=0||len>CHUNK||(end+1<total&&len%(256*1024)!==0))fail(409,"راجع موضع الاستكمال");const actual=Number(r.headers.get("content-length"));if(!r.body||actual!==len)fail(400,"طول غير صالح");const bytes=await r.arrayBuffer();if(bytes.byteLength!==len)fail(400,"الطول الفعلي غير صحيح");const result=await fetch(sessionURL(await decrypt(e,x.session)),{method:"PUT",redirect:"manual",headers:{"Content-Type":x.mime,"Content-Length":String(len),"Content-Range":r.headers.get("content-range")},body:bytes});return j(await recordResult(e,x,result))}}
+ if(p==="/api/admin/trash"&&m==="POST"){admin(u);const b=await body(r),x=await row(e,"SELECT * FROM uploads WHERE id=? AND status='complete'",b.id);if(!x?.drive_id)fail(404,"الملف غير موجود");await drive(e,"/files/"+encodeURIComponent(x.drive_id),{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({trashed:true})});await batch(e,[stmt(e,"UPDATE uploads SET status='trashed',updated=? WHERE id=?",now(),x.id),auditStmt(e,u.id,"file_trash",x.id,x.name)]);return j({ok:true})}
  fail(404,"المسار غير موجود")}
-export default {async fetch(r,e){let response;let allowed;try{allowed=new URL(e.APP_URL).origin}catch{return j({error:"التطبيق غير مهيأ"},503)}const origin=r.headers.get("origin");if(origin&&origin!==allowed)return j({error:"Origin not allowed"},403);const cors={"Access-Control-Allow-Origin":allowed,"Access-Control-Allow-Methods":"GET,POST,PUT,PATCH,OPTIONS","Access-Control-Allow-Headers":"Authorization,Content-Type,Content-Range","Access-Control-Max-Age":"600","Vary":"Origin","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"};try{if(r.method==="OPTIONS")response=new Response(null,{status:204});else response=await route(r,e)}catch(err){response=j({error:err instanceof Err?err.message:"خطأ في الخادم؛ حاول مرة أخرى"},err instanceof Err?err.status:500)}return new Response(response.body,{status:response.status,headers:{...Object.fromEntries(response.headers),...cors}})}};
+export default {async fetch(r,e){let response;let allowed;try{allowed=new URL(e.APP_URL).origin}catch{return j({error:"التطبيق غير مهيأ"},503)}const origin=r.headers.get("origin");if(origin&&origin!==allowed)return j({error:"Origin not allowed"},403);const cors={"Access-Control-Allow-Origin":allowed,"Access-Control-Allow-Methods":"GET,POST,PUT,PATCH,DELETE,OPTIONS","Access-Control-Allow-Headers":"Authorization,Content-Type,Content-Range","Access-Control-Max-Age":"600","Vary":"Origin","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"};try{if(r.method==="OPTIONS")response=new Response(null,{status:204});else response=await route(r,e)}catch(err){response=j({error:err instanceof Err?err.message:"خطأ في الخادم؛ حاول مرة أخرى"},err instanceof Err?err.status:500)}return new Response(response.body,{status:response.status,headers:{...Object.fromEntries(response.headers),...cors}})}};
 export {clean,hash,encrypt,decrypt,sessionURL,CHUNK};
