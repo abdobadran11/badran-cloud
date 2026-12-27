@@ -190,18 +190,18 @@ async function refreshPush(){
  const msg=$("push-status");if(demo||!me){$("push-toggle").disabled=true;return}
  $("push-toggle").disabled=false;
  if(!("serviceWorker" in navigator)||!("PushManager" in window)||!("Notification" in window)||ios&&!standalone){msg.textContent=ios?"ثبّت التطبيق على الشاشة الرئيسية ثم فعّل الإشعارات.":"إشعارات النظام غير مدعومة في هذا المتصفح.";return}
- const reg=await navigator.serviceWorker.getRegistration();const sub=await reg?.pushManager.getSubscription();$("push-toggle").textContent=sub?"إيقاف إشعارات الرفع":"تفعيل إشعارات الرفع";$("push-test").hidden=!sub;
- msg.textContent=sub?"الإشعارات مفعلة على هذا الجهاز.":"تستقبل إشعارًا عند تسجيل اكتمال الملف حتى إذا كان التطبيق مغلقًا.";
+ const reg=await navigator.serviceWorker.getRegistration();const sub=await reg?.pushManager.getSubscription();const enabled=!!sub&&(await api("/api/push/subscription")).enabled;$("push-toggle").textContent=enabled?"إيقاف إشعارات الرفع":"تفعيل إشعارات الرفع";$("push-test").hidden=!enabled;
+ msg.textContent=enabled?"الإشعارات مفعلة على هذا الجهاز.":"تستقبل إشعارًا عند تسجيل اكتمال الملف حتى إذا كان التطبيق مغلقًا.";
 }
 $("push-toggle").onclick=act(async()=>{
  if(ios&&!standalone){$("about-dialog").showModal();return}
  if(!("PushManager" in window)||!("Notification" in window))throw Error("الإشعارات غير مدعومة");
  const reg=await navigator.serviceWorker.getRegistration();if(!reg?.active)throw Error("انتظر تهيئة التطبيق وأعد المحاولة");
  const old=await reg.pushManager.getSubscription();
- if(old){await api("/api/push/subscription",{method:"DELETE"});await old.unsubscribe();await refreshPush();return}
+ if(old&&(await api("/api/push/subscription")).enabled){await api("/api/push/subscription",{method:"DELETE"});await old.unsubscribe();await refreshPush();return}
  const permission=await Notification.requestPermission();if(permission!=="granted")throw Error("لم يتم السماح بالإشعارات");
  const v=await api("/api/push/key");const raw=Uint8Array.from(atob(v.key.replace(/-/g,"+").replace(/_/g,"/").padEnd(Math.ceil(v.key.length/4)*4,"=")),c=>c.charCodeAt(0));
- const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:raw});
+ const sub=old||await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:raw});
  try{await api("/api/push/subscription",{method:"POST",body:sub.toJSON()})}catch(e){await sub.unsubscribe();throw e}
  await refreshPush();toast("تم تفعيل إشعارات الجهاز");
 });

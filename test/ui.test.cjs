@@ -1,11 +1,11 @@
-const test=require('node:test'),assert=require('node:assert/strict'),{chromium}=require('playwright'),http=require('node:http'),fs=require('node:fs'),path=require('node:path');
+const test=require('node:test'),assert=require('node:assert/strict'),{chromium,webkit,devices}=require('playwright'),http=require('node:http'),fs=require('node:fs'),path=require('node:path');
 const root=path.resolve(__dirname,'../docs'),endpoint='https://badran-cloud.kulaib-office-giza.workers.dev';
 async function serve(config=''){
  const server=http.createServer((req,res)=>{
   const name=req.url.split('?')[0]==='/'?'index.html':req.url.split('?')[0];
   if(name==='/config.js'){res.setHeader('Content-Type','application/javascript');return res.end('window.BADRAN_API='+JSON.stringify(config))}
   const file=path.join(root,name);
-  try{res.setHeader('Content-Type',({'.html':'text/html','.css':'text/css','.js':'application/javascript','.webmanifest':'application/manifest+json','.svg':'image/svg+xml','.png':'image/png'})[path.extname(file)]||'application/octet-stream');res.end(fs.readFileSync(file))}catch{res.statusCode=404;res.end()}
+  try{res.setHeader('Content-Type',({'.html':'text/html','.css':'text/css','.js':'application/javascript','.webmanifest':'application/manifest+json','.svg':'image/svg+xml','.png':'image/png','.woff2':'font/woff2'})[path.extname(file)]||'application/octet-stream');res.end(fs.readFileSync(file))}catch{res.statusCode=404;res.end()}
  });
  await new Promise(r=>server.listen(0,'127.0.0.1',r));return {url:'http://127.0.0.1:'+server.address().port,close:()=>new Promise(r=>server.close(r))};
 }
@@ -110,5 +110,15 @@ test('V3 queue survives reload and resumes from acknowledged chunk, theme and de
  await until(async()=>/مكتمل/.test(await page.locator('.file-row').first().textContent()),25000);
  assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
  assert.equal(state.postCount(),1);assert.deepEqual(state.chunks(),['bytes 0-4194303/4194305','bytes 4194304-4194304/4194305']);await context.close();
+ }finally{await browser?.close();await srv.close()}
+});
+
+test('iPhone WebKit responsive layout, Cairo, reduced motion and login',async()=>{
+ const srv=await serve(endpoint);let browser;
+ try{browser=await webkit.launch();const context=await browser.newContext({...devices['iPhone 13'],reducedMotion:'reduce',serviceWorkers:'block'});await mock(context);const page=await context.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ await page.goto(srv.url);await page.fill('#code','MEMBER_CODE_12345678901234567890');await page.click('#login-form button');await page.locator('#workspace').waitFor();
+ await page.evaluate(()=>document.fonts.ready.then(()=>true));assert.equal(await page.evaluate(()=>document.fonts.check('16px Cairo')),true);
+ assert.match(await page.locator('#device-status').textContent(),/iPhone/);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+ await page.click('#theme-toggle');assert.equal(await page.locator('html').getAttribute('data-theme'),'light');assert.deepEqual(errors,[]);await context.close();
  }finally{await browser?.close();await srv.close()}
 });

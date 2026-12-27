@@ -131,6 +131,7 @@ async function notifyComplete(e,x){
 }
 async function pushRoute(r,e,u,p,m){
  if(p==="/api/push/key"&&m==="GET")return j({key:(await vapidKeys(e)).public});
+ if(p==="/api/push/subscription"&&m==="GET")return j({enabled:!!await row(e,"SELECT session FROM push_subscriptions WHERE session=?",u.session)});
  if(p==="/api/push/subscription"&&m==="POST"){
   const sub=await validateSubscription(await body(r)),h=await hash(sub.endpoint);
   await batch(e,[stmt(e,"DELETE FROM push_subscriptions WHERE endpoint_hash=? AND session<>?",h,u.session),stmt(e,"INSERT INTO push_subscriptions(session,endpoint_hash,subscription,updated) VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET endpoint_hash=excluded.endpoint_hash,subscription=excluded.subscription,updated=excluded.updated",u.session,h,await encrypt(e,JSON.stringify(sub)),now())]);return j({ok:true});
