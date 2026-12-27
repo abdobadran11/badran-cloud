@@ -1,0 +1,27 @@
+name: V3 isolated large-video and push QA
+on:
+  push:
+    branches: ["qa/v3-mobile"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Server and independent RFC8291 decryption tests
+        run: node --test test/*.test.mjs
+      - name: Install browser QA dependencies
+        run: |
+          npm install --no-save --no-package-lock playwright
+          npx playwright install --with-deps chromium webkit
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Existing UI tests
+        run: node --test test/ui.test.cjs
+      - name: Large-video recovery and notification browser tests
+        run: node --test test/mobile-large.test.cjs
