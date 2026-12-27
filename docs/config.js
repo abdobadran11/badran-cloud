@@ -1,1 +1,1 @@
-window.BADRAN_API = ""; // Set to deployed Worker URL before enabling team uploads.
+window.BADRAN_API = "https://badran-cloud.kulaib-office-giza.workers.dev";
