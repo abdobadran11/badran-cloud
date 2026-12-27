@@ -101,16 +101,28 @@ async function validateSubscription(v){
  try{await crypto.subtle.importKey("raw",fromURL64(v.keys.p256dh),{name:"ECDH",namedCurve:"P-256"},false,[])}catch{fail(400,"مفتاح إشعارات غير صالح")}
  return {endpoint:v.endpoint,keys:{p256dh:v.keys.p256dh,auth:v.keys.auth}};
 }
+async function pushKeyPair(algorithm,usages){
+ const pair=await crypto.subtle.generateKey({name:algorithm,namedCurve:"P-256"},true,usages);
+ if(!("publicKey" in pair)||!("privateKey" in pair))throw Error("Expected asymmetric key pair");
+ return pair;
+}
+async function publicBytes(publicKey){
+ const raw=await crypto.subtle.exportKey("raw",publicKey);
+ if(!(raw instanceof ArrayBuffer))throw Error("Expected raw public key");
+ return new Uint8Array(raw);
+}
 async function vapidKeys(e){
  const keyName="vapid_v3";let saved=await getCfg(e,keyName);
- if(!saved){const pair=await crypto.subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},true,["sign","verify"]);const value={public:url64(await crypto.subtle.exportKey("raw",pair.publicKey)),private:await crypto.subtle.exportKey("jwk",pair.privateKey)};
+ if(!saved){const pair=await pushKeyPair("ECDSA",["sign","verify"]);const value={public:url64(await publicBytes(pair.publicKey)),private:await crypto.subtle.exportKey("jwk",pair.privateKey)};
  await run(e,"INSERT OR IGNORE INTO config(key,value) VALUES(?,?)",keyName,await encrypt(e,JSON.stringify(value)));saved=await getCfg(e,keyName)}
  return JSON.parse(await decrypt(e,saved));
 }
 async function hkdf(ikm,salt,info,len){const k=await crypto.subtle.importKey("raw",ikm,"HKDF",false,["deriveBits"]);return new Uint8Array(await crypto.subtle.deriveBits({name:"HKDF",hash:"SHA-256",salt,info},k,len*8))}
 async function pushPayload(sub,event){
- const ua=fromURL64(sub.keys.p256dh),auth=fromURL64(sub.keys.auth),pair=await crypto.subtle.generateKey({name:"ECDH",namedCurve:"P-256"},true,["deriveBits"]),pub=new Uint8Array(await crypto.subtle.exportKey("raw",pair.publicKey)),peer=await crypto.subtle.importKey("raw",ua,{name:"ECDH",namedCurve:"P-256"},false,[]);
- const secret=new Uint8Array(await crypto.subtle.deriveBits({name:"ECDH",public:peer},pair.privateKey,256)),salt=crypto.getRandomValues(new Uint8Array(16));
+ const ua=fromURL64(sub.keys.p256dh),auth=fromURL64(sub.keys.auth),pair=await pushKeyPair("ECDH",["deriveBits"]),pub=await publicBytes(pair.publicKey),peer=await crypto.subtle.importKey("raw",ua,{name:"ECDH",namedCurve:"P-256"},false,[]);
+ // Web Crypto uses the standard EcdhKeyDeriveParams.public field.
+ const derive={name:"ECDH",public:peer};
+ const secret=new Uint8Array(await crypto.subtle.deriveBits(derive,pair.privateKey,256)),salt=crypto.getRandomValues(new Uint8Array(16));
  const ikm=await hkdf(secret,auth,concat(enc.encode("WebPush: info\0"),ua,pub),32),cek=await hkdf(ikm,salt,enc.encode("Content-Encoding: aes128gcm\0"),16),nonce=await hkdf(ikm,salt,enc.encode("Content-Encoding: nonce\0"),12);
  const aes=await crypto.subtle.importKey("raw",cek,"AES-GCM",false,["encrypt"]),ct=new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv:nonce},aes,concat(enc.encode(JSON.stringify({event})),Uint8Array.of(2))));
  return concat(salt,Uint8Array.of(0,0,16,0,pub.length),pub,ct);
