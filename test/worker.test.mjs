@@ -4,7 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
 import worker,{clean,encrypt,decrypt,sessionURL} from '../worker/index.mjs';
 const db=new DatabaseSync(':memory:');db.exec(readFileSync(new URL('../worker/schema.sql',import.meta.url),'utf8'));
-const DB={prepare(q){return {bind(...a){return {first:async()=>db.prepare(q).get(...a),all:async()=>({results:db.prepare(q).all(...a)}),run:async()=>({meta:{changes:Number(db.prepare(q).run(...a).changes)}})}}}}};
+const DB={prepare(q){return {bind(...a){const sync=()=>({meta:{changes:Number(db.prepare(q).run(...a).changes)}});return {first:async()=>db.prepare(q).get(...a),all:async()=>({results:db.prepare(q).all(...a)}),run:async()=>sync(),sync}}}},async batch(list){db.exec("BEGIN");try{const result=list.map(x=>x.sync());db.exec("COMMIT");return result}catch(err){db.exec("ROLLBACK");throw err}}};
 const e={DB,APP_URL:'https://example.com/app/',ADMIN_CODE:'a'.repeat(64),DATA_KEY:Buffer.alloc(32,2).toString('base64')};
 async function req(path,method='GET',token,body,origin='https://example.com'){const h={Origin:origin};if(token)h.Authorization='Bearer '+token;if(body!==undefined)h['Content-Type']='application/json';const r=await worker.fetch(new Request('https://example.worker.dev'+path,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body)}),e);return [r.status,await r.json()]}
 let admin,member,other,org,otherOrg,memberId;
@@ -81,4 +81,92 @@ test('bridge: wrong account and unverified endpoint fail closed; authenticated c
   assert.equal((await req('/api/admin/trash','POST',user,{id:v.id}))[0],403);
   e.DRIVE_BRIDGE_KEY='c'.repeat(64);assert.equal((await req('/health'))[1].driveConnected,false);
  }finally{globalThis.fetch=real;delete e.DRIVE_BRIDGE_KEY;delete e.DRIVE_BRIDGE_URL;delete e.STORAGE_EMAIL;}
+});
+
+test('V2: additive migration preserves V1 data and can be applied again',()=>{
+ const before=db.prepare('SELECT COUNT(*) AS n FROM uploads').get().n;
+ const sql=readFileSync(new URL('../worker/migrations/002-v2.sql',import.meta.url),'utf8');
+ db.exec(sql); db.exec(sql);
+ assert.equal(db.prepare('SELECT COUNT(*) AS n FROM uploads').get().n,before);
+ assert.ok(db.prepare("SELECT name FROM sqlite_master WHERE name='device_sessions'").get());
+});
+let v2user,v2id,v2code,v2org,v2dev,v2other;
+test('V2: persistent member sessions, separate devices, legacy active migration and admin expiry',async()=>{
+ v2org=(await req('/api/admin/orgs','POST',admin,{name:'V2 Office'}))[1].id;
+ const m=(await req('/api/admin/members','POST',admin,{name:'V2 staff',org:v2org}))[1];v2id=m.id;v2code=m.code;
+ const a=(await req('/api/login','POST',null,{code:v2code}))[1];v2user=a.token;assert.equal(a.persistent,true);
+ const h=await (await import('../worker/index.mjs')).hash(v2user);
+ assert.equal(db.prepare('SELECT expires FROM sessions WHERE hash=?').get(h).expires,253402300799000);
+ const adminh=await (await import('../worker/index.mjs')).hash(admin);
+ assert.ok(db.prepare('SELECT expires FROM sessions WHERE hash=?').get(adminh).expires<Date.now()+8*86400000);
+ db.prepare('UPDATE sessions SET expires=? WHERE hash=?').run(Date.now()+3600000,h);
+ db.prepare('DELETE FROM device_sessions WHERE hash=?').run(h);
+ assert.equal((await req('/api/me','GET',v2user))[1].persistent,true);assert.equal(db.prepare('SELECT expires FROM sessions WHERE hash=?').get(h).expires,253402300799000);
+ v2other=(await req('/api/login','POST',null,{code:v2code}))[1].token;
+ const devices=(await req('/api/admin/devices?member='+v2id,'GET',admin))[1].devices;
+ assert.equal(devices.length,2);assert.ok(!devices.some(x=>x.id===v2user||x.id===v2other));v2dev=devices.find(x=>x.id===h).id;
+ assert.equal((await req('/api/admin/devices','GET',v2user))[0],403);
+ assert.equal((await req('/api/admin/devices/'+v2dev,'DELETE',v2user))[0],403);
+ assert.equal((await req('/api/admin/devices/'+v2dev,'DELETE',admin))[0],200);assert.equal((await req('/api/me','GET',v2user))[0],401);assert.equal((await req('/api/me','GET',v2other))[0],200);
+ v2user=v2other;
+});
+test('V2: member folder prefix enforcement and quota validation without Drive mutation',async()=>{
+ const p='/api/admin/members/'+v2id+'/policy';
+ assert.equal((await req(p,'PUT',v2user,{quotaBytes:100,allowedPaths:['allowed']}))[0],403);
+ assert.equal((await req(p,'PUT',admin,{quotaBytes:-1,allowedPaths:[]}))[0],400);
+ assert.equal((await req(p,'PUT',admin,{quotaBytes:100,allowedPaths:['../x']}))[0],400);
+ assert.equal((await req(p,'PUT',admin,{quotaBytes:100,allowedPaths:['allowed / child']}))[0],200);
+ const v=(await req('/api/me','GET',v2user))[1];assert.deepEqual(v.policy,{quotaBytes:100,allowedPaths:['allowed / child']});
+ for(const parts of [['allowed'],['allowed','childX'],['private']]){
+  assert.equal((await req('/api/folders','POST',v2user,{org:v2org,parts}))[0],403);
+  assert.equal((await req('/api/uploads','POST',v2user,{org:v2org,parts,name:'file.txt',size:10}))[0],403);
+ }
+ assert.equal((await req('/api/admin/members/'+v2id+'/policy','PUT',admin,{quotaBytes:100,allowedPaths:['allowed']}))[0],200);
+});
+test('V2: transactional quota, idempotency, duplicate pending vs complete, search, notifications, audit',async()=>{
+ const real=globalThis.fetch;let calls=0,folders=0;
+ db.prepare('UPDATE orgs SET root=? WHERE id=?').run('V2ROOT',v2org);
+ globalThis.fetch=async(url,init)=>{
+   const u=new URL(url);
+   if(u.pathname==='/drive/v3/files'&&init.method==='POST'){folders++;return new Response(JSON.stringify({id:'FOLDER'+folders}),{status:200})}
+   if(u.pathname==='/upload/drive/v3/files'&&init.method==='POST'){calls++;return new Response(null,{status:200,headers:{Location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=key'+calls}})}
+   if(u.pathname==='/upload/drive/v3/files'&&init.method==='PUT')return new Response(JSON.stringify({id:'DRIVE_FILE_'+calls,size:'50'}),{status:200});
+   if(u.pathname==='/drive/v3/about')return new Response(JSON.stringify({storageQuota:{limit:"1000000",usage:"250000",usageInDrive:"200000",usageInDriveTrash:"1000"}}));
+   throw Error('Unexpected URL '+url)
+ };
+ try{
+  const payload={org:v2org,parts:['allowed'],name:'quarterly_2026.pdf',mime:'application/pdf',size:50,fingerprint:'1'.repeat(64),requestKey:'2'.repeat(64)};
+  const [s,one]=await req('/api/uploads','POST',v2user,payload);assert.equal(s,201);assert.equal(calls,1);
+  const replay=await req('/api/uploads','POST',v2user,payload);assert.equal(replay[0],200);assert.equal(replay[1].id,one.id);assert.equal(calls,1);
+  assert.equal((await req('/api/uploads','POST',v2user,{...payload,requestKey:'3'.repeat(64)}))[0],409);
+  const [quota]=await req('/api/uploads','POST',v2user,{...payload,size:51,requestKey:'4'.repeat(64),fingerprint:'3'.repeat(64)});assert.equal(quota,413);assert.equal(calls,1);
+  assert.equal((await req('/api/uploads','POST',v2user,{...payload,requestKey:'bad'}))[0],400);
+  const put=await worker.fetch(new Request('https://example.worker.dev/api/uploads/'+one.id+'/chunk',{method:'PUT',headers:{Origin:'https://example.com',Authorization:'Bearer '+v2user,'Content-Range':'bytes 0-49/50','Content-Length':'50'},body:new Uint8Array(50)}),e);
+  assert.equal(put.status,200);assert.equal((await put.json()).status,'complete');
+  const dup=await req('/api/uploads','POST',v2user,{...payload,requestKey:'3'.repeat(64),name:'same-content.pdf'});assert.equal(dup[0],200);assert.equal(dup[1].duplicate,true);assert.equal(calls,1);
+  const hist=(await req('/api/uploads?q=quarterly_2026&status=complete&limit=1','GET',v2user))[1];assert.equal(hist.uploads.length,1);assert.equal(hist.uploads[0].name,payload.name);assert.equal(hist.uploads[0].driveId,undefined);
+  assert.equal((await req('/api/uploads?member='+v2id,'GET',v2user))[0],403);
+  assert.equal((await req('/api/uploads?q=%25','GET',v2user))[1].uploads.length,0);
+  const stats=(await req('/api/admin/stats','GET',admin))[1];const m=stats.byMember.find(x=>x.id===v2id);assert.equal(m.files,1);assert.equal(m.bytes,50);assert.equal(m.reservedBytes,50);assert.equal(m.quotaBytes,100);
+  assert.equal((await req('/api/admin/stats','GET',v2user))[0],403);
+  assert.equal((await req('/api/admin/storage','GET',v2user))[0],403);
+  const storage=(await req('/api/admin/storage','GET',admin))[1];assert.equal(storage.remaining,750000);
+  const n=(await req('/api/admin/notifications','GET',admin))[1];assert.ok(n.count>0);assert.ok(n.items.some(x=>x.id===one.id));assert.equal((await req('/api/admin/notifications','GET',v2user))[0],403);
+  assert.equal((await req('/api/admin/notifications/read','POST',admin,{through:n.through}))[0],200);assert.equal((await req('/api/admin/notifications','GET',admin))[1].count,0);
+  const audit=(await req('/api/admin/audit','GET',admin))[1].events;assert.ok(audit.some(x=>x.action==='policy_update'&&x.target===v2id));assert.ok(audit.some(x=>x.action==='device_revoke'));assert.ok(!JSON.stringify(audit).includes(v2code));assert.equal((await req('/api/admin/audit','GET',v2user))[0],403);
+  assert.equal((await req('/api/admin/members/'+v2id,'PATCH',admin,{active:false}))[0],200);assert.equal((await req('/api/me','GET',v2user))[0],401);assert.equal((await req('/api/login','POST',null,{code:v2code}))[0],401);
+  assert.equal((await req('/api/admin/devices?member='+v2id,'GET',admin))[1].devices.length,0);
+ }finally{globalThis.fetch=real}
+});
+test('V2: simultaneous upload claims enforce quota with no duplicate Drive sessions',async()=>{
+ const real=globalThis.fetch;let calls=0;
+ const member=(await req('/api/admin/members','POST',admin,{name:'Racing',org:v2org}))[1];
+ const u=(await req('/api/login','POST',null,{code:member.code}))[1].token;
+ await req('/api/admin/members/'+member.id+'/policy','PUT',admin,{quotaBytes:100,allowedPaths:['allowed']});
+ globalThis.fetch=async(url,init)=>{const t=new URL(url);if(t.pathname==='/upload/drive/v3/files'&&init.method==='POST'){calls++;await new Promise(r=>setTimeout(r,30));return new Response(null,{status:200,headers:{Location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=x'}})}throw Error('unexpected URL')};
+ try{
+ const b={org:v2org,parts:['allowed'],name:'race1.txt',size:75,fingerprint:'c'.repeat(64),requestKey:'d'.repeat(64)};
+ const result=await Promise.all([req('/api/uploads','POST',u,b),req('/api/uploads','POST',u,{...b,name:'race2.txt',fingerprint:'e'.repeat(64),requestKey:'f'.repeat(64)})]);
+ assert.deepEqual(result.map(x=>x[0]).sort((a,b)=>a-b),[201,413]);assert.equal(calls,1);
+ }finally{globalThis.fetch=real}
 });
