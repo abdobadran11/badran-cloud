@@ -30,6 +30,11 @@ function doPost(e) {
     const b=JSON.parse(e.postData.contents);
     if(!equal_(b.key,PropertiesService.getScriptProperties().getProperty('BRIDGE_KEY'))) return json_({ok:false});
     if(b.action==='health') return json_({ok:true,email:checkConnection()});
+    // Only the authenticated server can read aggregate quota; no existing files are listed.
+    if(b.action==='storage') {
+      const about=Drive.About.get({fields:'storageQuota'});
+      return json_({ok:true,storageQuota:about.storageQuota});
+    }
     if(b.action==='folder') {
       const v={name:name_(b.name,250),mimeType:'application/vnd.google-apps.folder'};
       if(b.parent) v.parents=[id_(b.parent)];
