@@ -99,3 +99,16 @@ test('admin policy, device revocation, reports, storage, audit and mobile layout
  await context.close();
  }finally{await browser?.close();await srv.close()}
 });
+test('V3 queue survives reload and resumes from acknowledged chunk, theme and device layout',async()=>{
+ const srv=await serve(endpoint);let browser;
+ try{browser=await launch();const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:'block'}),state=await mock(context);let page=await context.newPage();
+ await page.goto(srv.url);await page.fill('#code','MEMBER_CODE_12345678901234567890');await page.click('#login-form button');await page.locator('#workspace').waitFor();
+ await page.click('#theme-toggle');assert.equal(await page.locator('html').getAttribute('data-theme'),'light');await page.click('#theme-toggle');assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');
+ await page.fill('#folder','فعاليات');await page.locator('#files').setInputFiles({name:'persistent.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4194305,67)});
+ await page.click('#start');await until(()=>state.chunks().length>=1);
+ await page.close();page=await context.newPage();await page.goto(srv.url);await page.locator('#workspace').waitFor();
+ await until(async()=>/مكتمل/.test(await page.locator('.file-row').first().textContent()),25000);
+ assert.equal(await page.locator('html').getAttribute('data-theme'),'dark');assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+ assert.equal(state.postCount(),1);assert.deepEqual(state.chunks(),['bytes 0-4194303/4194305','bytes 4194304-4194304/4194305']);await context.close();
+ }finally{await browser?.close();await srv.close()}
+});

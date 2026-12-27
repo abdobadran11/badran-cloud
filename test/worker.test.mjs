@@ -170,3 +170,16 @@ test('V2: simultaneous upload claims enforce quota with no duplicate Drive sessi
  assert.deepEqual(result.map(x=>x[0]).sort((a,b)=>a-b),[201,413]);assert.equal(calls,1);
  }finally{globalThis.fetch=real}
 });
+test('V3: push keys, server-side encrypted subscriptions, origin validation and rate limit',async()=>{
+ const user=(await req('/api/login','POST',null,{code:e.ADMIN_CODE}))[1].token;
+ const first=await req('/api/push/key','GET',user);assert.equal(first[0],200);assert.match(first[1].key,/^[A-Za-z0-9_-]{87}$/);assert.equal((await req('/api/push/key','GET',user))[1].key,first[1].key);
+ assert.equal((await req('/api/push/key'))[0],401);
+ const pair=await crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},true,['deriveBits']),pub=Buffer.from(await crypto.subtle.exportKey('raw',pair.publicKey)).toString('base64url'),auth=Buffer.alloc(16,7).toString('base64url');
+ const sub={endpoint:'https://fcm.googleapis.com/fcm/send/test-subscription',keys:{p256dh:pub,auth}};
+ for(const endpoint of ['http://fcm.googleapis.com/fcm/send/x','https://fcm.googleapis.com.evil.test/x','https://127.0.0.1/x','https://fcm.googleapis.com@evil.test/x','https://a.push.apple.com:444/x'])assert.equal((await req('/api/push/subscription','POST',user,{...sub,endpoint}))[0],400);
+ assert.equal((await req('/api/push/subscription','POST',user,sub))[0],200);const saved=db.prepare('SELECT subscription FROM push_subscriptions').get().subscription;assert.equal(saved.includes(sub.endpoint),false);assert.deepEqual(JSON.parse(await decrypt(e,saved)),sub);
+ const real=globalThis.fetch;let sent=0;globalThis.fetch=async(url,init)=>{assert.equal(url,sub.endpoint);assert.equal(init.redirect,'manual');assert.match(init.headers.Authorization,/^vapid t=/);assert.equal(init.headers['Content-Encoding'],'aes128gcm');assert.ok(init.body.length>100);sent++;return new Response(null,{status:201})};
+ try{assert.equal((await req('/api/push/test','POST',user))[0],200);assert.equal((await req('/api/push/test','POST',user))[0],429);assert.equal(sent,1)}finally{globalThis.fetch=real}
+ assert.equal((await req('/api/logout','POST',user))[0],200);assert.equal(db.prepare('SELECT COUNT(*) AS n FROM push_subscriptions').get().n,0);
+});
+test('V3: migration adds only push storage and is safely repeatable',()=>{const d=new DatabaseSync(':memory:');const schema=readFileSync(new URL('../worker/schema.sql',import.meta.url),'utf8'),migration=readFileSync(new URL('../worker/migrations/003-v3.sql',import.meta.url),'utf8');d.exec(schema.replace(migration,''));d.exec("INSERT INTO orgs(id,name) VALUES('existing','Existing')");d.exec(migration);d.exec(migration);assert.equal(d.prepare("SELECT name FROM orgs WHERE id='existing'").get().name,'Existing');assert.equal(d.prepare('SELECT COUNT(*) AS n FROM push_subscriptions').get().n,0);d.close()});

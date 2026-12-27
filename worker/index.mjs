@@ -86,7 +86,61 @@ async function stats(e){
  const pending=await row(e,"SELECT COUNT(*) AS files,COALESCE(SUM(size),0) AS bytes FROM uploads WHERE status IN ('starting','uploading')");
  return {total,byMember,pending};
 }
-async function completeUpload(e,x,id){const changed=await run(e,"UPDATE uploads SET offset=size,status='complete',drive_id=?,session=NULL,updated=? WHERE id=? AND status='uploading'",id,now(),x.id);if(!changed.meta.changes){const current=await row(e,"SELECT status,drive_id FROM uploads WHERE id=?",x.id);if(current?.status!=="complete"||current.drive_id!==id)fail(409,"تغيرت حالة الملف")}return {id:x.id,offset:x.size,status:"complete"}}
+// Web Push RFC 8291, VAPID RFC 8292. Keys and endpoints encrypted at rest.
+const url64=b=>b64(b).replaceAll("+","-").replaceAll("/","_").replace(/=+$/,"");
+const fromURL64=s=>un64(s.replaceAll("-","+").replaceAll("_","/").padEnd(Math.ceil(s.length/4)*4,"="));
+const concat=(...xs)=>{const out=new Uint8Array(xs.reduce((n,x)=>n+x.length,0));let o=0;for(const x of xs){out.set(x,o);o+=x.length}return out};
+function validPushEndpoint(s){
+ if(typeof s!=="string"||s.length>2048)return false;
+ try{const u=new URL(s),h=u.hostname;
+ return u.protocol==="https:"&&!u.username&&!u.password&&!u.port&&!u.hash&&!u.search&&u.pathname.length>1&&(h==="fcm.googleapis.com"||h==="updates.push.services.mozilla.com"||h==="web.push.apple.com"||h.endsWith(".push.apple.com")||h==="notify.windows.com"||h.endsWith(".notify.windows.com"))
+ }catch{return false}
+}
+async function validateSubscription(v){
+ if(!v||!validPushEndpoint(v.endpoint)||typeof v.keys?.p256dh!=="string"||typeof v.keys?.auth!=="string"||!(/^[A-Za-z0-9_-]{87}$/).test(v.keys.p256dh)||!(/^[A-Za-z0-9_-]{22}$/).test(v.keys.auth))fail(400,"اشتراك إشعارات غير صالح");
+ try{await crypto.subtle.importKey("raw",fromURL64(v.keys.p256dh),{name:"ECDH",namedCurve:"P-256"},false,[])}catch{fail(400,"مفتاح إشعارات غير صالح")}
+ return {endpoint:v.endpoint,keys:{p256dh:v.keys.p256dh,auth:v.keys.auth}};
+}
+async function vapidKeys(e){
+ const keyName="vapid_v3";let saved=await getCfg(e,keyName);
+ if(!saved){const pair=await crypto.subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},true,["sign","verify"]);const value={public:url64(await crypto.subtle.exportKey("raw",pair.publicKey)),private:await crypto.subtle.exportKey("jwk",pair.privateKey)};
+ await run(e,"INSERT OR IGNORE INTO config(key,value) VALUES(?,?)",keyName,await encrypt(e,JSON.stringify(value)));saved=await getCfg(e,keyName)}
+ return JSON.parse(await decrypt(e,saved));
+}
+async function hkdf(ikm,salt,info,len){const k=await crypto.subtle.importKey("raw",ikm,"HKDF",false,["deriveBits"]);return new Uint8Array(await crypto.subtle.deriveBits({name:"HKDF",hash:"SHA-256",salt,info},k,len*8))}
+async function pushPayload(sub,event){
+ const ua=fromURL64(sub.keys.p256dh),auth=fromURL64(sub.keys.auth),pair=await crypto.subtle.generateKey({name:"ECDH",namedCurve:"P-256"},true,["deriveBits"]),pub=new Uint8Array(await crypto.subtle.exportKey("raw",pair.publicKey)),peer=await crypto.subtle.importKey("raw",ua,{name:"ECDH",namedCurve:"P-256"},false,[]);
+ const secret=new Uint8Array(await crypto.subtle.deriveBits({name:"ECDH",public:peer},pair.privateKey,256)),salt=crypto.getRandomValues(new Uint8Array(16));
+ const ikm=await hkdf(secret,auth,concat(enc.encode("WebPush: info\0"),ua,pub),32),cek=await hkdf(ikm,salt,enc.encode("Content-Encoding: aes128gcm\0"),16),nonce=await hkdf(ikm,salt,enc.encode("Content-Encoding: nonce\0"),12);
+ const aes=await crypto.subtle.importKey("raw",cek,"AES-GCM",false,["encrypt"]),ct=new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv:nonce},aes,concat(enc.encode(JSON.stringify({event})),Uint8Array.of(2))));
+ return concat(salt,Uint8Array.of(0,0,16,0,pub.length),pub,ct);
+}
+async function sendPush(e,s,event){
+ const sub=JSON.parse(await decrypt(e,s.subscription));if(!validPushEndpoint(sub.endpoint))return false;
+ const keys=await vapidKeys(e),priv=await crypto.subtle.importKey("jwk",keys.private,{name:"ECDSA",namedCurve:"P-256"},false,["sign"]);
+ const header=url64(enc.encode(JSON.stringify({typ:"JWT",alg:"ES256"}))),claims=url64(enc.encode(JSON.stringify({aud:new URL(sub.endpoint).origin,exp:Math.floor(now()/1000)+3600,sub:"mailto:"+e.STORAGE_EMAIL})));
+ const unsigned=header+"."+claims,signature=url64(await crypto.subtle.sign({name:"ECDSA",hash:"SHA-256"},priv,enc.encode(unsigned)));
+ const res=await fetch(sub.endpoint,{method:"POST",redirect:"manual",headers:{Authorization:"vapid t="+unsigned+"."+signature+", k="+keys.public,TTL:"3600","Content-Encoding":"aes128gcm","Content-Type":"application/octet-stream"},body:await pushPayload(sub,event)});
+ if(res.status===404||res.status===410)await run(e,"DELETE FROM push_subscriptions WHERE session=? AND endpoint_hash=?",s.session,s.endpoint_hash);
+ return res.ok;
+}
+async function notifyComplete(e,x){
+ // No file names, member names or other office data sent to lock screens.
+ const subs=await rows(e,"SELECT p.* FROM push_subscriptions p JOIN sessions s ON p.session=s.hash LEFT JOIN members m ON s.member=m.id WHERE s.expires>? AND (s.role='admin' OR (s.member=? AND m.active=1)) ORDER BY p.updated DESC LIMIT 8",now(),x.member);
+ await Promise.allSettled(subs.map(s=>sendPush(e,s,"complete")));
+}
+async function pushRoute(r,e,u,p,m){
+ if(p==="/api/push/key"&&m==="GET")return j({key:(await vapidKeys(e)).public});
+ if(p==="/api/push/subscription"&&m==="POST"){
+  const sub=await validateSubscription(await body(r)),h=await hash(sub.endpoint);
+  await batch(e,[stmt(e,"DELETE FROM push_subscriptions WHERE endpoint_hash=? AND session<>?",h,u.session),stmt(e,"INSERT INTO push_subscriptions(session,endpoint_hash,subscription,updated) VALUES(?,?,?,?) ON CONFLICT(session) DO UPDATE SET endpoint_hash=excluded.endpoint_hash,subscription=excluded.subscription,updated=excluded.updated",u.session,h,await encrypt(e,JSON.stringify(sub)),now())]);return j({ok:true});
+ }
+ if(p==="/api/push/subscription"&&m==="DELETE"){await run(e,"DELETE FROM push_subscriptions WHERE session=?",u.session);return j({ok:true})}
+ if(p==="/api/push/test"&&m==="POST"){const sub=await row(e,"SELECT * FROM push_subscriptions WHERE session=?",u.session);if(!sub)fail(404,"فعّل الإشعارات أولًا");const changed=await run(e,"UPDATE push_subscriptions SET last_test=? WHERE session=? AND last_test<?",now(),u.session,now()-60000);if(!changed.meta.changes)fail(429,"انتظر دقيقة قبل إعادة الاختبار");if(!await sendPush(e,sub,"test"))fail(502,"تعذر إرسال الإشعار");return j({ok:true})}
+ fail(404,"المسار غير موجود")
+}
+
+async function completeUpload(e,x,id){const changed=await run(e,"UPDATE uploads SET offset=size,status='complete',drive_id=?,session=NULL,updated=? WHERE id=? AND status='uploading'",id,now(),x.id);if(!changed.meta.changes){const current=await row(e,"SELECT status,drive_id FROM uploads WHERE id=?",x.id);if(current?.status!=="complete"||current.drive_id!==id)fail(409,"تغيرت حالة الملف")}else if(e.pushContext){e.pushContext.waitUntil(notifyComplete(e,x).catch(()=>{}))}return {id:x.id,offset:x.size,status:"complete"}}
 
 async function auth(r,e){const t=r.headers.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];if(!t)fail(401,"سجل الدخول");const s=await row(e,"SELECT * FROM sessions WHERE hash=? AND expires>?",await hash(t),now());if(!s)fail(401,"انتهت الجلسة");if(s.role==="admin"){await touchDevice(e,r,s);return {role:"admin",id:"admin",name:"Abdo Badran",session:s.hash}};const m=await row(e,"SELECT * FROM members WHERE id=? AND active=1",s.member);if(!m)fail(401,"الحساب متوقف");await touchDevice(e,r,s);return {role:"member",id:m.id,org:m.org,name:m.name,session:s.hash}}
 async function token(e){const stored=await getCfg(e,"refresh");if(!stored)fail(503,"لم يتم ربط Google Drive بعد");const cache=await getCfg(e,"access");if(cache){try{const a=JSON.parse(await decrypt(e,cache));if(a.expires>now()+60000)return a.token}catch{}}
@@ -191,17 +245,18 @@ async function createUpload(r,e,u){
 }
 
 async function route(r,e){const url=new URL(r.url),p=url.pathname.replace(/\/$/,"")||"/",m=r.method;
- if(p==="/health"&&m==="GET")return j({ok:true,version:"2.0.0",driveConnected:await driveConnected(e)});
+ if(p==="/health"&&m==="GET")return j({ok:true,version:"3.0.0",driveConnected:await driveConnected(e)});
  if(p==="/oauth/callback"&&m==="GET"){const state=url.searchParams.get("state"),code=url.searchParams.get("code");if(!state||!code||state.length!==64)fail(400,"لم يكتمل التفويض");const consumed=await run(e,"DELETE FROM oauth_states WHERE hash=? AND expires>?",await hash(state),now());if(!consumed.meta.changes)fail(403,"طلب التفويض منتهي أو غير صالح");if(await getCfg(e,"refresh"))fail(409,"تم الربط مسبقًا");const result=await fetch(TOKEN,{method:"POST",body:new URLSearchParams({code,client_id:e.GOOGLE_CLIENT_ID,client_secret:e.GOOGLE_CLIENT_SECRET,redirect_uri:url.origin+"/oauth/callback",grant_type:"authorization_code"})});if(!result.ok)fail(502,"تعذر تفويض Google");const a=await result.json();if(!a.refresh_token||!(a.scope||"").includes("https://www.googleapis.com/auth/drive.file"))fail(400,"لم يُمنح تفويض تخزين مستمر");if(!e.STORAGE_EMAIL)fail(503,"لم يتم تحديد حساب الأرشيف المتوقع");const info=await fetch(DRIVE+"/about?fields=user(emailAddress)",{headers:{Authorization:"Bearer "+a.access_token}});if(!info.ok)fail(502,"تعذر التحقق من حساب Google");const profile=await info.json();if(profile.user?.emailAddress?.toLowerCase()!==e.STORAGE_EMAIL.trim().toLowerCase())fail(403,"اختر حساب الأرشيف المعتمد");await setCfg(e,"refresh",await encrypt(e,a.refresh_token));return Response.redirect(e.APP_URL+"?drive=connected",303)}
  if(p==="/api/login"&&m==="POST"){const b=await body(r),code=String(b.code||"").trim();if(code.length<24||code.length>128)fail(401,"رمز الدخول غير صحيح");const h=await hash(code);let s;if(e.ADMIN_CODE&&e.ADMIN_CODE.length>=24&&same(h,await hash(e.ADMIN_CODE)))s={role:"admin",id:"admin"};else{const a=await row(e,"SELECT id FROM members WHERE code_hash=? AND active=1",h);if(!a)fail(401,"رمز الدخول غير صحيح");s={role:"member",id:a.id}}const t=random(),h2=await hash(t),expiry=s.role==="member"?MEMBER_EXPIRY:now()+7*86400000;const result=await batch(e,[stmt(e,"INSERT INTO sessions(hash,member,role,expires) SELECT ?,?,?,? WHERE ?='admin' OR EXISTS(SELECT 1 FROM members WHERE id=? AND active=1 AND code_hash=?)",h2,s.id,s.role,expiry,s.role,s.id,h),stmt(e,"INSERT INTO device_sessions(hash,member,role,label,created,last_seen) SELECT hash,member,role,?,?,? FROM sessions WHERE hash=?",deviceLabel(r),now(),now(),h2)]);if(!result[0].meta.changes)fail(401,"الحساب متوقف");await audit(e,s.id,"login",s.id,s.role);return j({token:t,role:s.role,persistent:s.role==="member"})}
  const u=await auth(r,e);
- if(p==="/api/logout"&&m==="POST"){await batch(e,[stmt(e,"DELETE FROM sessions WHERE hash=?",u.session),stmt(e,"DELETE FROM device_sessions WHERE hash=?",u.session),auditStmt(e,u.id,"logout",u.id)]);return j({ok:true})}
+ if(p.startsWith("/api/push/"))return pushRoute(r,e,u,p,m);
+ if(p==="/api/logout"&&m==="POST"){await batch(e,[stmt(e,"DELETE FROM sessions WHERE hash=?",u.session),stmt(e,"DELETE FROM device_sessions WHERE hash=?",u.session),stmt(e,"DELETE FROM push_subscriptions WHERE session=?",u.session),auditStmt(e,u.id,"logout",u.id)]);return j({ok:true})}
  if(p==="/api/me"&&m==="GET"){const orgs=u.role==="admin"?await rows(e,"SELECT id,name FROM orgs ORDER BY name"):await rows(e,"SELECT id,name FROM orgs WHERE id=?",u.org);return j({user:{id:u.id,name:u.name,role:u.role,org:u.org},orgs,driveConnected:await driveConnected(e),policy:await policy(e,u),persistent:u.role==="member"})}
  if(p==="/api/admin/oauth"&&m==="POST"){admin(u);if(bridgeEnabled(e)){const b=await bridgeCall(e,{action:"health"});if(!e.STORAGE_EMAIL||b.email?.toLowerCase()!==e.STORAGE_EMAIL.trim().toLowerCase())fail(403,"حساب الأرشيف غير صحيح");await setCfg(e,"bridge_ready",await hash(e.DRIVE_BRIDGE_URL+"|"+e.STORAGE_EMAIL+"|"+e.DRIVE_BRIDGE_KEY));await audit(e,u.id,"drive_connect","archive","Google Drive");return j({connected:true})}if(await getCfg(e,"refresh"))fail(409,"تم الربط بالفعل");if(!e.GOOGLE_CLIENT_ID||!e.GOOGLE_CLIENT_SECRET||!e.DATA_KEY||!e.STORAGE_EMAIL)fail(503,"أكمل إعداد مفاتيح Google في Cloudflare");const state=random();await run(e,"INSERT INTO oauth_states(hash,expires) VALUES(?,?)",await hash(state),now()+600000);return j({url:"https://accounts.google.com/o/oauth2/v2/auth?"+query({client_id:e.GOOGLE_CLIENT_ID,redirect_uri:url.origin+"/oauth/callback",response_type:"code",scope:"https://www.googleapis.com/auth/drive.file",access_type:"offline",prompt:"consent",state})})}
  if(p==="/api/admin/orgs"&&m==="POST"){admin(u);const b=await body(r),id=random(),name=clean(b.name,100);await batch(e,[stmt(e,"INSERT INTO orgs(id,name) VALUES(?,?)",id,name),auditStmt(e,u.id,"org_create",id,name)]);return j({id,name},201)}
  if(p==="/api/admin/members"&&m==="GET"){admin(u);return j({members:await rows(e,"SELECT members.id,members.name,members.org,members.active,orgs.name AS organization,member_policies.quota_bytes AS quotaBytes,member_policies.allowed_paths FROM members JOIN orgs ON orgs.id=members.org LEFT JOIN member_policies ON member_policies.member=members.id ORDER BY members.created DESC LIMIT 500")})}
  if(p==="/api/admin/members"&&m==="POST"){admin(u);const b=await body(r),org=await row(e,"SELECT id FROM orgs WHERE id=?",b.org);if(!org)fail(404,"المؤسسة غير موجودة");const code=random(),id=random(),name=clean(b.name,100);await batch(e,[stmt(e,"INSERT INTO members(id,org,name,code_hash,created) VALUES(?,?,?,?,?)",id,org.id,name,await hash(code),now()),auditStmt(e,u.id,"member_create",id,name)]);return j({id,name,code},201)}
- if(/^\/api\/admin\/members\/[a-f0-9]{64}$/.test(p)&&m==="PATCH"){admin(u);const id=p.split("/").pop(),b=await body(r);if(typeof b.active!=="boolean")fail(400,"حالة غير صالحة");if(!await row(e,"SELECT id FROM members WHERE id=?",id))fail(404,"العضو غير موجود");const changes=[stmt(e,"UPDATE members SET active=? WHERE id=?",b.active?1:0,id),auditStmt(e,u.id,b.active?"member_enable":"member_disable",id)];if(!b.active)changes.push(stmt(e,"DELETE FROM sessions WHERE member=?",id),stmt(e,"DELETE FROM device_sessions WHERE member=?",id));await batch(e,changes);return j({ok:true})}
+ if(/^\/api\/admin\/members\/[a-f0-9]{64}$/.test(p)&&m==="PATCH"){admin(u);const id=p.split("/").pop(),b=await body(r);if(typeof b.active!=="boolean")fail(400,"حالة غير صالحة");if(!await row(e,"SELECT id FROM members WHERE id=?",id))fail(404,"العضو غير موجود");const changes=[stmt(e,"UPDATE members SET active=? WHERE id=?",b.active?1:0,id),auditStmt(e,u.id,b.active?"member_enable":"member_disable",id)];if(!b.active)changes.push(stmt(e,"DELETE FROM push_subscriptions WHERE session IN (SELECT hash FROM sessions WHERE member=?)",id),stmt(e,"DELETE FROM sessions WHERE member=?",id),stmt(e,"DELETE FROM device_sessions WHERE member=?",id));await batch(e,changes);return j({ok:true})}
  if(p==="/api/admin/devices"&&m==="GET"){
   admin(u);const id=url.searchParams.get("member");
   const extra=id?" AND d.member=?":"",args=id?[now(),id]:[now()];
@@ -211,7 +266,7 @@ async function route(r,e){const url=new URL(r.url),p=url.pathname.replace(/\/$/,
  if(/^\/api\/admin\/devices\/[a-f0-9]{64}$/.test(p)&&m==="DELETE"){
   admin(u);const id=p.split("/").pop();if(id===u.session)fail(400,"استخدم تسجيل الخروج لجهازك الحالي");
   const d=await row(e,"SELECT member FROM sessions WHERE hash=?",id);if(!d)fail(404,"الجهاز غير موجود");
-  await batch(e,[stmt(e,"DELETE FROM sessions WHERE hash=?",id),stmt(e,"DELETE FROM device_sessions WHERE hash=?",id),auditStmt(e,u.id,"device_revoke",d.member,id.slice(0,12))]);return j({ok:true});
+  await batch(e,[stmt(e,"DELETE FROM sessions WHERE hash=?",id),stmt(e,"DELETE FROM device_sessions WHERE hash=?",id),stmt(e,"DELETE FROM push_subscriptions WHERE session=?",id),auditStmt(e,u.id,"device_revoke",d.member,id.slice(0,12))]);return j({ok:true});
  }
  if(/^\/api\/admin\/members\/[a-f0-9]{64}\/policy$/.test(p)&&m==="PUT"){
   admin(u);const id=p.split("/")[4],b=await body(r);
@@ -247,5 +302,5 @@ async function route(r,e){const url=new URL(r.url),p=url.pathname.replace(/\/$/,
  if(match){const x=await uploadInfo(e,u,match[1]);if(x.status==="uploading")await checkPath(e,u,x.folder);if(match[2]==="status"&&m==="GET")return j(await probe(e,x));if(match[2]==="chunk"&&m==="PUT"){if(x.status!=="uploading"||!x.session)fail(409,"الرفع غير متاح");const range=r.headers.get("content-range")?.match(/^bytes (\d+)-(\d+)\/(\d+)$/);if(!range)fail(400,"نطاق غير صالح");const [start,end,total]=range.slice(1).map(Number),len=end-start+1;if(![start,end,total].every(Number.isSafeInteger)||start!==x.offset||end>=x.size||total!==x.size||len<=0||len>CHUNK||(end+1<total&&len%(256*1024)!==0))fail(409,"راجع موضع الاستكمال");const actual=Number(r.headers.get("content-length"));if(!r.body||actual!==len)fail(400,"طول غير صالح");const bytes=await r.arrayBuffer();if(bytes.byteLength!==len)fail(400,"الطول الفعلي غير صحيح");const result=await fetch(sessionURL(await decrypt(e,x.session)),{method:"PUT",redirect:"manual",headers:{"Content-Type":x.mime,"Content-Length":String(len),"Content-Range":r.headers.get("content-range")},body:bytes});return j(await recordResult(e,x,result))}}
  if(p==="/api/admin/trash"&&m==="POST"){admin(u);const b=await body(r),x=await row(e,"SELECT * FROM uploads WHERE id=? AND status='complete'",b.id);if(!x?.drive_id)fail(404,"الملف غير موجود");await drive(e,"/files/"+encodeURIComponent(x.drive_id),{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({trashed:true})});await batch(e,[stmt(e,"UPDATE uploads SET status='trashed',updated=? WHERE id=?",now(),x.id),auditStmt(e,u.id,"file_trash",x.id,x.name)]);return j({ok:true})}
  fail(404,"المسار غير موجود")}
-export default {async fetch(r,e){let response;let allowed;try{allowed=new URL(e.APP_URL).origin}catch{return j({error:"التطبيق غير مهيأ"},503)}const origin=r.headers.get("origin");if(origin&&origin!==allowed)return j({error:"Origin not allowed"},403);const cors={"Access-Control-Allow-Origin":allowed,"Access-Control-Allow-Methods":"GET,POST,PUT,PATCH,DELETE,OPTIONS","Access-Control-Allow-Headers":"Authorization,Content-Type,Content-Range","Access-Control-Max-Age":"600","Vary":"Origin","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"};try{if(r.method==="OPTIONS")response=new Response(null,{status:204});else response=await route(r,e)}catch(err){response=j({error:err instanceof Err?err.message:"خطأ في الخادم؛ حاول مرة أخرى"},err instanceof Err?err.status:500)}return new Response(response.body,{status:response.status,headers:{...Object.fromEntries(response.headers),...cors}})}};
-export {clean,hash,encrypt,decrypt,sessionURL,CHUNK};
+export default {async fetch(r,e,ctx){e={...e,pushContext:ctx};let response;let allowed;try{allowed=new URL(e.APP_URL).origin}catch{return j({error:"التطبيق غير مهيأ"},503)}const origin=r.headers.get("origin");if(origin&&origin!==allowed)return j({error:"Origin not allowed"},403);const cors={"Access-Control-Allow-Origin":allowed,"Access-Control-Allow-Methods":"GET,POST,PUT,PATCH,DELETE,OPTIONS","Access-Control-Allow-Headers":"Authorization,Content-Type,Content-Range","Access-Control-Max-Age":"600","Vary":"Origin","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"};try{if(r.method==="OPTIONS")response=new Response(null,{status:204});else response=await route(r,e)}catch(err){response=j({error:err instanceof Err?err.message:"خطأ في الخادم؛ حاول مرة أخرى"},err instanceof Err?err.status:500)}return new Response(response.body,{status:response.status,headers:{...Object.fromEntries(response.headers),...cors}})}};
+export {clean,hash,encrypt,decrypt,sessionURL,CHUNK,validPushEndpoint,pushPayload};
