@@ -203,8 +203,8 @@ async function route(r,e){const url=new URL(r.url),p=url.pathname.replace(/\/$/,
  if(p==="/api/admin/members"&&m==="POST"){admin(u);const b=await body(r),org=await row(e,"SELECT id FROM orgs WHERE id=?",b.org);if(!org)fail(404,"المؤسسة غير موجودة");const code=random(),id=random(),name=clean(b.name,100);await batch(e,[stmt(e,"INSERT INTO members(id,org,name,code_hash,created) VALUES(?,?,?,?,?)",id,org.id,name,await hash(code),now()),auditStmt(e,u.id,"member_create",id,name)]);return j({id,name,code},201)}
  if(/^\/api\/admin\/members\/[a-f0-9]{64}$/.test(p)&&m==="PATCH"){admin(u);const id=p.split("/").pop(),b=await body(r);if(typeof b.active!=="boolean")fail(400,"حالة غير صالحة");if(!await row(e,"SELECT id FROM members WHERE id=?",id))fail(404,"العضو غير موجود");const changes=[stmt(e,"UPDATE members SET active=? WHERE id=?",b.active?1:0,id),auditStmt(e,u.id,b.active?"member_enable":"member_disable",id)];if(!b.active)changes.push(stmt(e,"DELETE FROM sessions WHERE member=?",id),stmt(e,"DELETE FROM device_sessions WHERE member=?",id));await batch(e,changes);return j({ok:true})}
  if(p==="/api/admin/devices"&&m==="GET"){
-  admin(u);const id=url.searchParams.get("member"),args=[now()];
-  const extra=id?" AND d.member=?":"";if(id)args.push(id);
+  admin(u);const id=url.searchParams.get("member");
+  const extra=id?" AND d.member=?":"",args=id?[now(),id]:[now()];
   const devices=await rows(e,"SELECT d.hash AS id,d.member,d.label,d.created,d.last_seen AS lastSeen,COALESCE(m.name,'Abdo Badran') AS name,d.role FROM device_sessions d JOIN sessions s ON s.hash=d.hash LEFT JOIN members m ON m.id=d.member WHERE s.expires>?"+extra+" ORDER BY d.last_seen DESC LIMIT 500",...args);
   return j({devices:devices.map(d=>({...d,current:d.id===u.session}))});
  }
