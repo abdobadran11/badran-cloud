@@ -45,3 +45,40 @@ test('mocked Drive resumable upload: bytes, status, completion and archive permi
  const hist=(await req('/api/uploads','GET',user))[1].uploads.find(x=>x.id===id);assert.equal(hist.status,'complete');assert.equal(hist.driveId,undefined);
  }finally{globalThis.fetch=real}
 });
+
+test('bridge: wrong account and unverified endpoint fail closed; authenticated call permits resumable upload',async()=>{
+ const real=globalThis.fetch;
+ e.DRIVE_BRIDGE_URL='https://script.google.com/macros/s/test/exec';e.DRIVE_BRIDGE_KEY='b'.repeat(64);e.STORAGE_EMAIL='office@example.com';
+ const newOrg=(await req('/api/admin/orgs','POST',admin,{name:'Bridge org'}))[1].id;
+ const m=(await req('/api/admin/members','POST',admin,{name:'Bridge member',org:newOrg}))[1];
+ const user=(await req('/api/login','POST',null,{code:m.code}))[1].token;
+ let owner='incorrect@example.com',payload,folderCount=0;
+ globalThis.fetch=async(url,init)=>{
+  const u=new URL(url);
+  if(u.origin==='https://script.google.com'){
+   assert.equal(init.method,'POST');assert.equal(init.redirect,'manual');payload=JSON.parse(init.body);assert.equal(payload.key,e.DRIVE_BRIDGE_KEY);
+   return new Response(null,{status:302,headers:{Location:'https://script.googleusercontent.com/macros/echo?user_content_key=fake'}});
+  }
+  if(u.origin==='https://script.googleusercontent.com'){
+   assert.equal(init.method,'GET');assert.equal(init.body,undefined);assert.equal(init.headers,undefined);
+   if(payload.action==='health')return new Response(JSON.stringify({ok:true,email:owner}));
+   if(payload.action==='folder'){folderCount++;return new Response(JSON.stringify({ok:true,data:{id:'FOLDER'+folderCount}}))}
+   if(payload.action==='start'){assert.equal(payload.name,'test.txt');assert.equal(payload.parent,'FOLDER2');return new Response(JSON.stringify({ok:true,location:'https://www.googleapis.com/upload/drive/v3/files?upload_id=fake'}))}
+  }
+  if(u.origin==='https://www.googleapis.com'&&init.method==='PUT')return new Response(JSON.stringify({id:'FILE'}));
+  throw Error('Unexpected fetch');
+ };
+ try{
+  assert.equal((await req('/health'))[1].driveConnected,false);
+  assert.equal((await req('/api/admin/oauth','POST',user))[0],403);
+  assert.equal((await req('/api/admin/oauth','POST',admin))[0],403);
+  assert.equal((await req('/api/folders','POST',user,{org:newOrg,parts:['test']}))[0],503);
+  owner=e.STORAGE_EMAIL;
+  assert.equal((await req('/api/admin/oauth','POST',admin))[1].connected,true);
+  assert.equal((await req('/health'))[1].driveConnected,true);
+  const [s,v]=await req('/api/uploads','POST',user,{org:newOrg,parts:['test'],name:'test.txt',size:2,mime:'text/plain'});assert.equal(s,201);assert.equal(v.session,undefined);assert.equal(folderCount,2);
+  const r=await worker.fetch(new Request('https://example.worker.dev/api/uploads/'+v.id+'/chunk',{method:'PUT',headers:{Origin:'https://example.com',Authorization:'Bearer '+user,'Content-Range':'bytes 0-1/2','Content-Length':'2'},body:new Uint8Array([65,66])}),e);assert.equal(r.status,200);assert.equal((await r.json()).status,'complete');
+  assert.equal((await req('/api/admin/trash','POST',user,{id:v.id}))[0],403);
+  e.DRIVE_BRIDGE_KEY='c'.repeat(64);assert.equal((await req('/health'))[1].driveConnected,false);
+ }finally{globalThis.fetch=real;delete e.DRIVE_BRIDGE_KEY;delete e.DRIVE_BRIDGE_URL;delete e.STORAGE_EMAIL;}
+});
