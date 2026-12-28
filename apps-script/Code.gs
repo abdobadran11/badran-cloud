@@ -54,6 +54,15 @@ function doPost(e) {
       const r=Drive.Files.list({q:"trashed = false and appProperties has { key='uploadId' and value='"+ref+"' }",fields:'files(id,size),nextPageToken',pageSize:10});
       return json_({ok:true,data:{files:r.files||[]}});
     }
+    if(b.action==='read') {
+      const id=id_(b.id),ref=hex_(b.uploadId),org=hex_(b.org);
+      const f=Drive.Files.get(id,{fields:'appProperties,size,trashed,mimeType'});
+      if(f.trashed||!f.appProperties||f.appProperties.uploadId!==ref||f.appProperties.organization!==org||Number(f.size)!==b.size||!Number.isSafeInteger(b.size)||b.size<1||b.size>8*1024*1024) throw Error('not an allowed file');
+      if(!Number.isSafeInteger(b.offset)||!Number.isSafeInteger(b.length)||b.offset<0||b.length<1||b.length>512*1024||b.offset+b.length>b.size) throw Error('bad range');
+      const r=google_(api+'/files/'+id+'?alt=media','get',null,{Range:'bytes='+b.offset+'-'+(b.offset+b.length-1)});
+      const bytes=r.getContent();if(bytes.length!==b.length)throw Error('bad length');
+      return json_({ok:true,data:{bytes:Utilities.base64Encode(bytes)}});
+    }
     if(b.action==='trash') {
       const id=id_(b.id);
       const f=Drive.Files.get(id,{fields:'appProperties'});
