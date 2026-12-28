@@ -24,7 +24,7 @@ async function mock(context){
   const a=r.headers().authorization==='Bearer '+adminToken;
   if(!a&&r.headers().authorization!=='Bearer '+memberToken)return out({error:'غير مصرح'},401);
   if(!a&&disabled)return out({error:'الحساب متوقف'},401);
-  if(p==='/api/me')return out({user:{role:a?'admin':'member',id:a?'admin':memberId,name:a?'Abdo Badran':member.name,org:orgId},orgs:[{id:orgId,name:'المكتب'}],driveConnected:true,policy:{quotaBytes:null,allowedPaths:[]}});
+  if(p==='/api/me')return out({user:{role:a?'admin':'member',id:a?'admin':memberId,name:a?'Abdo Badran':member.name,org:orgId},orgs:[{id:orgId,name:'المكتب'}],features:{memberProfiles:true},driveConnected:true,policy:{quotaBytes:null,allowedPaths:[]}});
   if(p==='/api/logout')return out({ok:true});
   if(p==='/api/folders')return out(m==='GET'?{paths:['فعاليات'],allowedPaths:[]}:{path:'فعاليات'});
   if(p==='/api/uploads'&&m==='POST'){
@@ -41,6 +41,7 @@ async function mock(context){
   if(p==='/api/uploads'&&m==='GET')return out({uploads:completed?[{id:uploadId,name:'test.bin',folder:'فعاليات',size:4194305,status:'complete',created:Date.now(),...(a?{uploader:member.name,organization:'المكتب',driveId:'drive-id'}:{})}]:[],nextOffset:null});
   if(!a)return out({error:'غير مصرح'},403);
   if(p==='/api/admin/members'&&m==='GET')return out({members:[member]});
+  if(p==='/api/admin/members/'+memberId+'/profile'){Object.assign(member,r.postDataJSON());return out({ok:true})}
   if(p==='/api/admin/members/'+memberId+'/policy'){policy=r.postDataJSON();member.quotaBytes=policy.quotaBytes;member.allowed_paths=JSON.stringify(policy.allowedPaths);return out(policy)}
   if(p==='/api/admin/members/'+memberId&&m==='PATCH'){disabled=!r.postDataJSON().active;member.active=disabled?0:1;return out({ok:true})}
   if(p==='/api/admin/devices'&&m==='GET')return out({devices:revoked?[]:[{id:'f'.repeat(64),member:memberId,label:'Android · Chrome',name:member.name,role:'member',created:Date.now(),lastSeen:Date.now(),current:false}]});
@@ -75,7 +76,7 @@ test('member persistence, automatic uncertain-chunk recovery and duplicate preve
  assert.deepEqual(state.chunks(),['bytes 0-4194303/4194305','bytes 4194304-4194304/4194305']);
  await page.locator('#files').setInputFiles({name:'duplicate.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4194305,65)});await page.click('#start');await until(async()=>/مكرر/.test(await page.locator('.file-row').last().textContent()));
  assert.equal(state.postCount(),2);
- await page.click('[data-page="history"]');await page.locator('#history .record').waitFor();assert.equal(await page.locator('#history .danger').count(),0);assert.equal(await page.locator('#history a').count(),0);
+ await page.click('[data-page="history"]');await page.locator('#history .record').waitFor();for(const width of [320,360,390]){await page.setViewportSize({width,height:844});assert.equal(await page.evaluate(()=>[...document.querySelectorAll('#history-filter input,#history-filter select,#history-filter button,header button')].filter(e=>e.getClientRects().length).every(e=>{const r=e.getBoundingClientRect();return r.left>=-1&&r.right<=innerWidth+1})),true)}assert.equal(await page.locator('#history .danger').count(),0);assert.equal(await page.locator('#history a').count(),0);
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);assert.deepEqual(errors,[]);
  await page.click('#logout');await page.locator('#login').waitFor();assert.equal(await page.evaluate(()=>localStorage.getItem('bc-member-token-v2')),null);
  await context.close();
@@ -85,7 +86,7 @@ test('admin policy, device revocation, reports, storage, audit and mobile layout
  const srv=await serve(endpoint);let browser;
  try{browser=await launch();const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:'block',acceptDownloads:true}),state=await mock(context),page=await context.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('dialog',d=>d.accept());
  await page.goto(srv.url);await page.fill('#code','ADMIN_CODE_12345678901234567890');await page.click('#login-form button');await page.locator('#workspace').waitFor();assert.equal(await page.evaluate(()=>localStorage.getItem('bc-member-token-v2')),null);
- await page.click('#admin-nav');await page.getByRole('button',{name:'الصلاحيات والمساحة'}).click();await page.fill('#policy-quota','25');await page.fill('#policy-paths','فعاليات / صور');await page.click('#policy-form button[type="submit"]');await until(()=>state.policy()!==null);assert.deepEqual(state.policy(),{quotaBytes:25*1048576,allowedPaths:['فعاليات / صور']});
+ await page.click('#admin-nav');await page.getByRole('button',{name:'تعديل الدور والمسمى'}).click();await page.fill('#profile-title','المصور');await page.fill('#profile-team-role','توثيق');await page.click('#profile-form button[type="submit"]');await page.getByText('المصور · توثيق',{exact:true}).waitFor();await page.getByRole('button',{name:'الصلاحيات والمساحة'}).click();await page.fill('#policy-quota','25');await page.fill('#policy-paths','فعاليات / صور');await page.click('#policy-form button[type="submit"]');await until(()=>state.policy()!==null);assert.deepEqual(state.policy(),{quotaBytes:25*1048576,allowedPaths:['فعاليات / صور']});
  await page.click('#devices-nav');await page.getByRole('button',{name:'إيقاف الجهاز',exact:true}).click();await until(()=>state.revoked());
  await page.click('#stats-nav');await page.locator('#stats-members table').waitFor();await page.click('#refresh-storage');await page.locator('#storage-info progress').waitFor();
  const download=page.waitForEvent('download');await page.click('#export-stats');assert.match((await download).suggestedFilename(),/\.xlsx$/);
