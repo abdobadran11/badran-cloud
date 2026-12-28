@@ -24,7 +24,7 @@ async function mock(context){
   const a=r.headers().authorization==='Bearer '+adminToken;
   if(!a&&r.headers().authorization!=='Bearer '+memberToken)return out({error:'غير مصرح'},401);
   if(!a&&disabled)return out({error:'الحساب متوقف'},401);
-  if(p==='/api/me')return out({user:{role:a?'admin':'member',id:a?'admin':memberId,name:a?'Abdo Badran':member.name,org:orgId},orgs:[{id:orgId,name:'المكتب'}],features:{memberProfiles:true},driveConnected:true,policy:{quotaBytes:null,allowedPaths:[]}});
+  if(p==='/api/me')return out({user:{role:a?'admin':'member',id:a?'admin':memberId,name:a?'Abdo Badran':member.name,org:orgId,...(a?{}:{jobTitle:'المصور الإعلامي',teamRole:'توثيق'})},orgs:[{id:orgId,name:'المكتب'}],features:{memberProfiles:true},driveConnected:true,policy:{quotaBytes:null,allowedPaths:[]}});
   if(p==='/api/logout')return out({ok:true});
   if(p==='/api/folders')return out(m==='GET'?{paths:['فعاليات'],allowedPaths:[]}:{path:'فعاليات'});
   if(p==='/api/uploads'&&m==='POST'){
@@ -68,7 +68,7 @@ test('code-only login, installation help and file queue',async()=>{
 test('member persistence, automatic uncertain-chunk recovery and duplicate prevention UI',async()=>{
  const srv=await serve(endpoint);let browser;
  try{browser=await launch();const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:'block'}),state=await mock(context);let page=await context.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
- await page.goto(srv.url);await page.fill('#code','MEMBER_CODE_12345678901234567890');await page.click('#login-form button');await page.locator('#workspace').waitFor();assert.equal(await page.locator('#admin-nav').isVisible(),false);
+ await page.goto(srv.url);await page.fill('#code','MEMBER_CODE_12345678901234567890');await page.click('#login-form button');await page.locator('#workspace').waitFor();assert.equal(await page.locator('#admin-nav').isVisible(),false);assert.match(await page.locator('#role').textContent(),/المصور الإعلامي.*توثيق.*رفع فقط/);assert.equal(await page.locator('#capture').getAttribute('accept'),'image/*');assert.equal(await page.locator('#video-capture').getAttribute('accept'),'video/*');assert.equal(await page.locator('#video-capture').getAttribute('capture'),'environment');assert.equal(await page.locator('#camera').isVisible(),true);assert.equal(await page.locator('#video-camera').isVisible(),true);
  assert.equal(await page.evaluate(()=>!!localStorage.getItem('bc-member-token-v2')),true);
  await page.close();page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));await page.goto(srv.url);await page.locator('#workspace').waitFor();assert.match(await page.locator('#role').textContent(),/رفع فقط/);
  await page.fill('#folder','فعاليات');await page.locator('#files').setInputFiles({name:'test.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4194305,65)});assert.match(await page.locator('.file-row').first().textContent(),/0%/);assert.equal(await page.locator('#stat-percent').textContent(),'0%');await page.click('#start');
