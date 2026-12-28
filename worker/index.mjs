@@ -262,11 +262,118 @@ async function createUpload(r,e,u){
  }
 }
 
+// V4: Google identity is deliberately separate from archive OAuth and Drive access.
+const googleSignIn=e=>!!(e.GOOGLE_SIGNIN_CLIENT_ID&&e.GOOGLE_SIGNIN_CLIENT_SECRET);
+const v4roles=new Set(["uploader","photographer","editor","reviewer","coordinator"]);
+const roleFor=async(e,u)=>u.role==="admin"?"admin":((await row(e,"SELECT role FROM v4_permissions WHERE member=?",u.id))?.role||"uploader");
+const v4text=(v,max,required=false)=>{if(v==null)v="";if(typeof v!=="string"||v.length>max||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(v))fail(400,"نص غير صالح");v=v.trim();if(required&&!v)fail(400,"أدخل القيمة المطلوبة");return v};
+const v4manager=(u,role)=>{if(u.role!=="admin"&&role!=="coordinator")fail(403,"غير مصرح")};
+const v4reviewer=(u,role)=>{if(u.role!=="admin"&&!["coordinator","reviewer"].includes(role))fail(403,"غير مصرح")};
+const v4scope=(u,org)=>{if(u.role!=="admin"&&u.org!==org)fail(403,"غير مصرح")};
+const v4deleted=async(e,id)=>!!await row(e,"SELECT member FROM v4_deleted_members WHERE member=?",id);
+const revokeStmts=(e,id)=>[stmt(e,"DELETE FROM push_subscriptions WHERE session IN (SELECT hash FROM sessions WHERE member=?)",id),stmt(e,"DELETE FROM device_sessions WHERE member=?",id),stmt(e,"DELETE FROM sessions WHERE member=?",id)];
+async function consumeV4(e,secret,kind){
+ if(!hex64(secret))fail(400,"طلب غير صالح");
+ const v=await row(e,"DELETE FROM v4_oauth_tickets WHERE hash=? AND kind=? AND expires>? RETURNING payload",await hash(secret),kind,now());
+ if(!v)fail(400,"انتهت صلاحية الطلب أو استُخدم سابقًا");return JSON.parse(v.payload);
+}
+async function putV4(e,secret,kind,payload,ttl){await run(e,"INSERT INTO v4_oauth_tickets(hash,kind,payload,expires) VALUES(?,?,?,?)",await hash(secret),kind,JSON.stringify(payload),now()+ttl)}
+const googleReturn=(e,fragment)=>{const dest=new URL(e.APP_URL);dest.search="";dest.hash=fragment;return Response.redirect(dest.href,303)};
+async function googleV4(r,e,p,m,url){
+ if(p==="/api/v4/config"&&m==="GET")return j({googleEnabled:googleSignIn(e),version:"4.0.0"});
+ if(!googleSignIn(e))fail(503,"تسجيل Google غير مُهيأ بعد");
+ if(p==="/api/v4/google/start"&&m==="POST"){
+  const b=await body(r);if(!hex64(b.challenge))fail(400,"طلب غير صالح");
+  let link=null;if(b.link===true){const u=await auth(r,e);if(u.role!=="member")fail(403,"ربط Google متاح لحسابات الأعضاء");link={id:u.id,session:u.session}}
+  await run(e,"DELETE FROM v4_oauth_tickets WHERE expires<=?",now());
+  const state=random(),verifier=random(),redirect=url.origin+"/api/v4/google/callback";
+  await putV4(e,state,"state",{challenge:b.challenge,verifier,redirect,link},600000);
+  const pkce=url64(await crypto.subtle.digest("SHA-256",enc.encode(verifier)));
+  return j({url:"https://accounts.google.com/o/oauth2/v2/auth?"+query({client_id:e.GOOGLE_SIGNIN_CLIENT_ID,redirect_uri:redirect,response_type:"code",scope:"openid email profile",state,code_challenge:pkce,code_challenge_method:"S256",prompt:"select_account"})});
+ }
+ if(p==="/api/v4/google/callback"&&m==="GET"){
+  try{const s=await consumeV4(e,url.searchParams.get("state"),"state"),code=url.searchParams.get("code");
+   if(!code||code.length>2048||s.redirect!==url.origin+"/api/v4/google/callback")throw Error("OAuth");
+   const tr=await fetch(TOKEN,{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({code,client_id:e.GOOGLE_SIGNIN_CLIENT_ID,client_secret:e.GOOGLE_SIGNIN_CLIENT_SECRET,redirect_uri:s.redirect,grant_type:"authorization_code",code_verifier:s.verifier})});
+   if(!tr.ok)throw Error("token");const tv=await tr.json();if(typeof tv.access_token!=="string")throw Error("token");
+   const ur=await fetch("https://openidconnect.googleapis.com/v1/userinfo",{headers:{Authorization:"Bearer "+tv.access_token},redirect:"error"});
+   if(!ur.ok)throw Error("userinfo");const g=await ur.json();if(typeof g.sub!=="string"||!g.sub||g.sub.length>255||g.email_verified!==true||typeof g.email!=="string"||!g.email.includes("@")||g.email.length>254)throw Error("identity");
+   const ticket=random();await putV4(e,ticket,"ticket",{challenge:s.challenge,subject:await hash("google:"+g.sub),email:g.email,name:v4text(typeof g.name==="string"?g.name.slice(0,100):g.email.split("@")[0].slice(0,100),100)||"عضو Google",link:s.link},300000);
+   return googleReturn(e,"google-ticket="+ticket);
+  }catch{return googleReturn(e,"google-error=1")}
+ }
+ if(p==="/api/v4/google/finish"&&m==="POST"){
+  const b=await body(r);if(!hex64(b.ticket)||!hex64(b.verifier))fail(400,"طلب غير صالح");
+  const k=await hash(b.ticket),stored=await row(e,"SELECT payload FROM v4_oauth_tickets WHERE hash=? AND kind='ticket' AND expires>?",k,now());
+  if(!stored||!same(JSON.parse(stored.payload).challenge,await hash(b.verifier)))fail(400,"طلب دخول غير مطابق");
+  const g=await consumeV4(e,b.ticket,"ticket");
+  if(g.link){
+   const s=await row(e,"SELECT member FROM sessions WHERE hash=? AND member=? AND role='member' AND expires>?",g.link.session,g.link.id,now());
+   if(!s||!await row(e,"SELECT id FROM members WHERE id=? AND active=1",g.link.id)||await v4deleted(e,g.link.id))fail(401,"انتهت الجلسة الأصلية");
+   const u=await auth(r,e);if(u.id!==g.link.id||u.session!==g.link.session)fail(403,"اربط من الحساب الأصلي");
+   const existing=await row(e,"SELECT member,status FROM v4_google_identities WHERE subject_hash=?",g.subject);
+   if(existing?.status==="approved"&&existing.member===u.id)return j({linked:true});
+   if(existing&&existing.status!=="pending")fail(409,"هذا الحساب مرتبط أو موقوف");
+   if(await row(e,"SELECT subject_hash FROM v4_google_identities WHERE member=?",u.id))fail(409,"الحساب مرتبط سابقًا");
+   try{await batch(e,[stmt(e,"INSERT INTO v4_google_identities(subject_hash,email,display_name,member,status,created,updated) VALUES(?,?,?,?,'approved',?,?) ON CONFLICT(subject_hash) DO UPDATE SET member=excluded.member,status='approved',updated=excluded.updated WHERE v4_google_identities.status='pending'",g.subject,g.email,g.name,u.id,now(),now()),auditStmt(e,u.id,"google_link",u.id)])}catch{fail(409,"الحساب مرتبط سابقًا")}
+   const after=await row(e,"SELECT member,status FROM v4_google_identities WHERE subject_hash=?",g.subject);if(after?.member!==u.id||after.status!=="approved")fail(409,"تعذر الربط");return j({linked:true});
+  }
+  await run(e,"INSERT OR IGNORE INTO v4_google_identities(subject_hash,email,display_name,status,created,updated) VALUES(?,?,?,'pending',?,?)",g.subject,g.email,g.name,now(),now());
+  const identity=await row(e,"SELECT member,status FROM v4_google_identities WHERE subject_hash=?",g.subject);
+  if(identity.status==="pending")return j({pending:true});
+  if(identity.status!=="approved"||!identity.member||await v4deleted(e,identity.member))fail(403,"الحساب غير مسموح له");
+  const t=random(),h2=await hash(t);
+  const result=await batch(e,[stmt(e,"INSERT INTO sessions(hash,member,role,expires) SELECT ?,id,'member',? FROM members WHERE id=? AND active=1",h2,MEMBER_EXPIRY,identity.member),stmt(e,"INSERT INTO device_sessions(hash,member,role,label,created,last_seen) SELECT hash,member,role,?,?,? FROM sessions WHERE hash=?",deviceLabel(r),now(),now(),h2)]);
+  if(!result[0].meta.changes)fail(401,"الحساب متوقف");await audit(e,identity.member,"login",identity.member,"google");return j({token:t,role:"member",persistent:true});
+ }
+ fail(404,"المسار غير موجود");
+}
+async function v4Route(r,e,u,p,m,url){
+ const role=await roleFor(e,u);
+ if(p==="/api/v4/me"&&m==="GET"){const g=u.role==="member"?await row(e,"SELECT email FROM v4_google_identities WHERE member=? AND status='approved'",u.id):null;return j({role,googleLinked:!!g,googleEmail:g?.email||null,googleEnabled:googleSignIn(e)})}
+ if(p==="/api/v4/admin/requests"&&m==="GET"){admin(u);return j({requests:await rows(e,"SELECT subject_hash AS id,email,display_name AS name,status,created FROM v4_google_identities WHERE status='pending' ORDER BY created DESC LIMIT 500")})}
+ const request=p.match(/^\/api\/v4\/admin\/requests\/([a-f0-9]{64})$/);
+ if(request&&m==="PUT"){admin(u);const b=await body(r),id=request[1],g=await row(e,"SELECT * FROM v4_google_identities WHERE subject_hash=? AND status='pending'",id);if(!g)fail(404,"الطلب غير موجود");
+  if(b.action==="reject"){await batch(e,[stmt(e,"UPDATE v4_google_identities SET status='rejected',updated=? WHERE subject_hash=? AND status='pending'",now(),id),auditStmt(e,u.id,"google_reject",id)]);return j({ok:true})}
+  if(b.action!=="approve")fail(400,"إجراء غير صالح");const org=await row(e,"SELECT id FROM orgs WHERE id=?",b.org);if(!org)fail(404,"المؤسسة غير موجودة");
+  if(b.existingMember){const prior=await row(e,"SELECT id FROM members WHERE id=? AND org=? AND active=1",b.existingMember,org.id);if(!prior||await v4deleted(e,prior.id))fail(400,"الحساب الحالي غير صالح");if(await row(e,"SELECT subject_hash FROM v4_google_identities WHERE member=?",prior.id))fail(409,"الحساب مرتبط بالفعل");let changed;try{changed=await run(e,"UPDATE v4_google_identities SET member=?,status='approved',updated=? WHERE subject_hash=? AND status='pending'",prior.id,now(),id)}catch{fail(409,"الحساب مرتبط بالفعل")}if(!changed.meta.changes)fail(409,"تمت معالجة الطلب");await audit(e,u.id,"google_approve_existing",prior.id);return j({id:prior.id,ok:true})}
+  const member=random(),code=await hash(random()),name=clean(b.name||g.display_name,100),profile=validateProfile(b);
+  const result=await batch(e,[stmt(e,"INSERT INTO members(id,org,name,code_hash,created) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM v4_google_identities WHERE subject_hash=? AND status='pending')",member,org.id,name,code,now(),id),stmt(e,"UPDATE v4_google_identities SET member=?,status='approved',updated=? WHERE subject_hash=? AND status='pending' AND EXISTS(SELECT 1 FROM members WHERE id=?)",member,now(),id,member),stmt(e,"INSERT INTO config(key,value) SELECT ?,? WHERE EXISTS(SELECT 1 FROM members WHERE id=?)",profileKey(member),JSON.stringify(profile),member)]);
+  if(!result[0].meta.changes||!result[1].meta.changes)fail(409,"تمت معالجة الطلب");await audit(e,u.id,"google_approve",member);return j({id:member,ok:true});
+ }
+ const account=p.match(/^\/api\/v4\/admin\/members\/([a-f0-9]{64})(?:\/(devices|permissions))?$/);
+ if(account){admin(u);const id=account[1];if(!await row(e,"SELECT id FROM members WHERE id=?",id))fail(404,"العضو غير موجود");
+  if(account[2]==="devices"&&m==="DELETE"){await batch(e,[...revokeStmts(e,id),auditStmt(e,u.id,"devices_revoke_all",id)]);return j({ok:true})}
+  if(account[2]==="permissions"&&m==="PUT"){const b=await body(r);if(!v4roles.has(b.role)||await v4deleted(e,id))fail(400,"دور غير صالح");await batch(e,[stmt(e,"INSERT INTO v4_permissions(member,role) VALUES(?,?) ON CONFLICT(member) DO UPDATE SET role=excluded.role",id,b.role),auditStmt(e,u.id,"role_update",id,b.role)]);return j({ok:true})}
+  if(!account[2]&&m==="DELETE"){if(await v4deleted(e,id))return j({ok:true});await batch(e,[stmt(e,"INSERT OR IGNORE INTO v4_deleted_members(member,deleted_at) VALUES(?,?)",id,now()),stmt(e,"UPDATE members SET active=0,code_hash=? WHERE id=?",await hash(random()),id),stmt(e,"UPDATE v4_google_identities SET status='deleted',email='',display_name='',updated=? WHERE member=?",now(),id),...revokeStmts(e,id),auditStmt(e,u.id,"member_delete",id)]);return j({ok:true})}
+ }
+ if(p==="/api/v4/admin/member-status"&&m==="GET"){admin(u);return j({members:await rows(e,"SELECT m.id,COALESCE(p.role,'uploader') AS workRole,g.email,d.deleted_at AS deleted FROM members m LEFT JOIN v4_permissions p ON m.id=p.member LEFT JOIN v4_google_identities g ON m.id=g.member AND g.status='approved' LEFT JOIN v4_deleted_members d ON m.id=d.member LIMIT 500")})}
+ if(p==="/api/v4/events"&&m==="GET"){
+  const events=u.role==="admin"?await rows(e,"SELECT e.*,o.name AS organization FROM v4_events e JOIN orgs o ON o.id=e.org ORDER BY day DESC LIMIT 200"):["coordinator","reviewer","editor"].includes(role)?await rows(e,"SELECT e.*,o.name AS organization FROM v4_events e JOIN orgs o ON o.id=e.org WHERE e.org=? ORDER BY day DESC LIMIT 200",u.org):await rows(e,"SELECT e.*,o.name AS organization FROM v4_events e JOIN orgs o ON o.id=e.org JOIN v4_tasks t ON t.event=e.id WHERE t.member=? ORDER BY day DESC LIMIT 200",u.id);
+  const tasks=u.role==="admin"?await rows(e,"SELECT t.*,m.name FROM v4_tasks t JOIN members m ON m.id=t.member ORDER BY updated DESC LIMIT 500"):["coordinator","reviewer"].includes(role)?await rows(e,"SELECT t.*,m.name FROM v4_tasks t JOIN members m ON m.id=t.member JOIN v4_events e ON e.id=t.event WHERE e.org=? ORDER BY updated DESC LIMIT 500",u.org):await rows(e,"SELECT t.*,m.name FROM v4_tasks t JOIN members m ON m.id=t.member WHERE t.member=? ORDER BY updated DESC LIMIT 500",u.id);return j({events,tasks,role})
+ }
+ if(p==="/api/v4/events"&&m==="POST"){v4manager(u,role);const b=await body(r),o=await row(e,"SELECT id FROM orgs WHERE id=?",b.org);if(!o)fail(404,"المؤسسة غير موجودة");v4scope(u,o.id);const title=clean(b.title,100),day=b.day;if(typeof day!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(day)||!Number.isFinite(Date.parse(day))||new Date(day).toISOString().slice(0,10)!==day)fail(400,"تاريخ غير صالح");const id=random(),path="فعاليات / "+day+" - "+title;try{await batch(e,[stmt(e,"INSERT INTO v4_events(id,org,title,day,path,description,created) VALUES(?,?,?,?,?,?,?)",id,o.id,title,day,path,v4text(b.description,500),now()),auditStmt(e,u.id,"event_create",id,title)])}catch{fail(409,"قد تكون الفعالية موجودة بالفعل")}return j({id,path},201)}
+ const task=p.match(/^\/api\/v4\/events\/([a-f0-9]{64})\/tasks$/);
+ if(task&&m==="POST"){v4manager(u,role);const event=await row(e,"SELECT * FROM v4_events WHERE id=?",task[1]);if(!event)fail(404,"الفعالية غير موجودة");v4scope(u,event.org);const b=await body(r),member=await row(e,"SELECT id FROM members WHERE id=? AND org=? AND active=1",b.member,event.org);if(!member)fail(400,"عضو غير صالح");const id=random();await batch(e,[stmt(e,"INSERT INTO v4_tasks(id,event,member,instructions,state,updated) VALUES(?,?,?,?,'assigned',?) ON CONFLICT(event,member) DO UPDATE SET instructions=excluded.instructions,state='assigned',note='',updated=excluded.updated",id,event.id,member.id,v4text(b.instructions,500,true),now()),auditStmt(e,u.id,"task_assign",event.id)]);if(e.pushContext)e.pushContext.waitUntil((async()=>{const s=await rows(e,"SELECT p.* FROM push_subscriptions p JOIN sessions s ON s.hash=p.session WHERE s.member=? AND s.expires>? LIMIT 8",member.id,now());await Promise.allSettled(s.map(x=>sendPush(e,x,"task")))})().catch(()=>{}));return j({ok:true})}
+ const change=p.match(/^\/api\/v4\/tasks\/([a-f0-9]{64})$/);
+ if(change&&m==="PUT"){const t=await row(e,"SELECT t.*,e.org FROM v4_tasks t JOIN v4_events e ON e.id=t.event WHERE t.id=?",change[1]);if(!t)fail(404,"المهمة غير موجودة");v4scope(u,t.org);const b=await body(r);
+  if(b.state==="submitted"){if(t.member!==u.id||!["assigned","redo"].includes(t.state))fail(403,"غير مصرح")}else{v4reviewer(u,role);if(!["approved","redo"].includes(b.state)||t.state!=="submitted")fail(400,"حالة غير صالحة")}
+  const result=await run(e,"UPDATE v4_tasks SET state=?,note=?,updated=? WHERE id=? AND state=?",b.state,v4text(b.note,500),now(),t.id,t.state);if(!result.meta.changes)fail(409,"تغيرت حالة المهمة");await audit(e,u.id,"task_update",t.id,b.state);return j({ok:true})
+ }
+ if(p==="/api/v4/team"&&m==="GET"){v4manager(u,role);const list=u.role==="admin"?await rows(e,"SELECT id,name,org FROM members WHERE active=1 ORDER BY name LIMIT 500"):await rows(e,"SELECT id,name,org FROM members WHERE active=1 AND org=? ORDER BY name LIMIT 500",u.org);return j({members:list})}
+ if(p==="/api/v4/reviews"&&m==="GET"){let clause="",args=[];if(u.role!=="admin"){if(["coordinator","reviewer","editor"].includes(role)){clause=" AND x.org=?";args.push(u.org);if(role==="editor")clause+=" AND r.state='approved'"}else{clause=" AND x.member=?";args.push(u.id)}}const list=await rows(e,"SELECT x.id,x.name,x.folder,x.size,x.created,x.org,x.mime,m.name AS uploader,r.state AS review,r.note"+(u.role==="admin"?",x.drive_id AS driveId":"")+" FROM uploads x LEFT JOIN members m ON m.id=x.member LEFT JOIN v4_reviews r ON r.upload=x.id WHERE x.status='complete'"+clause+" ORDER BY x.created DESC LIMIT 200",...args);return j({files:list,role})}
+ const review=p.match(/^\/api\/v4\/reviews\/([a-f0-9]{64})$/);
+ if(review&&m==="PUT"){v4reviewer(u,role);const x=await row(e,"SELECT org FROM uploads WHERE id=? AND status='complete'",review[1]);if(!x)fail(404,"الملف غير موجود");v4scope(u,x.org);const b=await body(r);if(!["approved","rejected","redo"].includes(b.state))fail(400,"حالة غير صالحة");await batch(e,[stmt(e,"INSERT INTO v4_reviews(upload,state,note,actor,updated) VALUES(?,?,?,?,?) ON CONFLICT(upload) DO UPDATE SET state=excluded.state,note=excluded.note,actor=excluded.actor,updated=excluded.updated",review[1],b.state,v4text(b.note,500),u.id,now()),auditStmt(e,u.id,"file_review",review[1],b.state)]);return j({ok:true})}
+ fail(404,"المسار غير موجود");
+}
+
 async function route(r,e){const url=new URL(r.url),p=url.pathname.replace(/\/$/,"")||"/",m=r.method;
- if(p==="/health"&&m==="GET")return j({ok:true,version:"3.1.0",driveConnected:await driveConnected(e)});
+ if(p==="/health"&&m==="GET")return j({ok:true,version:"4.0.0",driveConnected:await driveConnected(e)});
+ if(p==="/api/v4/config"||p.startsWith("/api/v4/google/"))return googleV4(r,e,p,m,url);
  if(p==="/oauth/callback"&&m==="GET"){const state=url.searchParams.get("state"),code=url.searchParams.get("code");if(!state||!code||state.length!==64)fail(400,"لم يكتمل التفويض");const consumed=await run(e,"DELETE FROM oauth_states WHERE hash=? AND expires>?",await hash(state),now());if(!consumed.meta.changes)fail(403,"طلب التفويض منتهي أو غير صالح");if(await getCfg(e,"refresh"))fail(409,"تم الربط مسبقًا");const result=await fetch(TOKEN,{method:"POST",body:new URLSearchParams({code,client_id:e.GOOGLE_CLIENT_ID,client_secret:e.GOOGLE_CLIENT_SECRET,redirect_uri:url.origin+"/oauth/callback",grant_type:"authorization_code"})});if(!result.ok)fail(502,"تعذر تفويض Google");const a=await result.json();if(!a.refresh_token||!(a.scope||"").includes("https://www.googleapis.com/auth/drive.file"))fail(400,"لم يُمنح تفويض تخزين مستمر");if(!e.STORAGE_EMAIL)fail(503,"لم يتم تحديد حساب الأرشيف المتوقع");const info=await fetch(DRIVE+"/about?fields=user(emailAddress)",{headers:{Authorization:"Bearer "+a.access_token}});if(!info.ok)fail(502,"تعذر التحقق من حساب Google");const profile=await info.json();if(profile.user?.emailAddress?.toLowerCase()!==e.STORAGE_EMAIL.trim().toLowerCase())fail(403,"اختر حساب الأرشيف المعتمد");await setCfg(e,"refresh",await encrypt(e,a.refresh_token));return Response.redirect(e.APP_URL+"?drive=connected",303)}
  if(p==="/api/login"&&m==="POST"){const b=await body(r),code=String(b.code||"").trim();if(code.length<24||code.length>128)fail(401,"رمز الدخول غير صحيح");const h=await hash(code);let s;if(e.ADMIN_CODE&&e.ADMIN_CODE.length>=24&&same(h,await hash(e.ADMIN_CODE)))s={role:"admin",id:"admin"};else{const a=await row(e,"SELECT id FROM members WHERE code_hash=? AND active=1",h);if(!a)fail(401,"رمز الدخول غير صحيح");s={role:"member",id:a.id}}const t=random(),h2=await hash(t),expiry=s.role==="member"?MEMBER_EXPIRY:now()+7*86400000;const result=await batch(e,[stmt(e,"INSERT INTO sessions(hash,member,role,expires) SELECT ?,?,?,? WHERE ?='admin' OR EXISTS(SELECT 1 FROM members WHERE id=? AND active=1 AND code_hash=?)",h2,s.id,s.role,expiry,s.role,s.id,h),stmt(e,"INSERT INTO device_sessions(hash,member,role,label,created,last_seen) SELECT hash,member,role,?,?,? FROM sessions WHERE hash=?",deviceLabel(r),now(),now(),h2)]);if(!result[0].meta.changes)fail(401,"الحساب متوقف");await audit(e,s.id,"login",s.id,s.role);return j({token:t,role:s.role,persistent:s.role==="member"})}
  const u=await auth(r,e);
+ if(p.startsWith("/api/v4/"))return v4Route(r,e,u,p,m,url);
  if(p.startsWith("/api/push/"))return pushRoute(r,e,u,p,m);
  if(p==="/api/logout"&&m==="POST"){await batch(e,[stmt(e,"DELETE FROM sessions WHERE hash=?",u.session),stmt(e,"DELETE FROM device_sessions WHERE hash=?",u.session),stmt(e,"DELETE FROM push_subscriptions WHERE session=?",u.session),auditStmt(e,u.id,"logout",u.id)]);return j({ok:true})}
  if(p==="/api/me"&&m==="GET"){const orgs=u.role==="admin"?await rows(e,"SELECT id,name FROM orgs ORDER BY name"):await rows(e,"SELECT id,name FROM orgs WHERE id=?",u.org);return j({user:{id:u.id,name:u.name,role:u.role,org:u.org,...(u.role==="member"?readProfile(await getCfg(e,profileKey(u.id))):blankProfile())},features:{memberProfiles:true},orgs,driveConnected:await driveConnected(e),policy:await policy(e,u),persistent:u.role==="member"})}
@@ -275,7 +382,7 @@ async function route(r,e){const url=new URL(r.url),p=url.pathname.replace(/\/$/,
  if(p==="/api/admin/members"&&m==="GET"){admin(u);return j({members:(await rows(e,"SELECT members.id,members.name,members.org,members.active,orgs.name AS organization,member_policies.quota_bytes AS quotaBytes,member_policies.allowed_paths,config.value AS profile_value FROM members JOIN orgs ON orgs.id=members.org LEFT JOIN member_policies ON member_policies.member=members.id LEFT JOIN config ON config.key=(\'member_profile:\' || members.id) ORDER BY members.created DESC LIMIT 500")).map(({profile_value,...m})=>({...m,...readProfile(profile_value)}))})}
  if(p==="/api/admin/members"&&m==="POST"){admin(u);const b=await body(r),org=await row(e,"SELECT id FROM orgs WHERE id=?",b.org);if(!org)fail(404,"المؤسسة غير موجودة");const code=random(),id=random(),name=clean(b.name,100),profile=validateProfile(b);await batch(e,[stmt(e,"INSERT INTO members(id,org,name,code_hash,created) VALUES(?,?,?,?,?)",id,org.id,name,await hash(code),now()),auditStmt(e,u.id,"member_create",id,name),profileStmt(e,id,profile)]);return j({id,name,code,...profile},201)}
  if(/^\/api\/admin\/members\/[a-f0-9]{64}\/profile$/.test(p)&&m==="PUT"){admin(u);const id=p.split("/")[4],b=await body(r),profile=validateProfile(b);if(!await row(e,"SELECT id FROM members WHERE id=?",id))fail(404,"العضو غير موجود");await batch(e,[profileStmt(e,id,profile),auditStmt(e,u.id,"member_profile",id,JSON.stringify(profile))]);return j(profile)}
- if(/^\/api\/admin\/members\/[a-f0-9]{64}$/.test(p)&&m==="PATCH"){admin(u);const id=p.split("/").pop(),b=await body(r);if(typeof b.active!=="boolean")fail(400,"حالة غير صالحة");if(!await row(e,"SELECT id FROM members WHERE id=?",id))fail(404,"العضو غير موجود");const changes=[stmt(e,"UPDATE members SET active=? WHERE id=?",b.active?1:0,id),auditStmt(e,u.id,b.active?"member_enable":"member_disable",id)];if(!b.active)changes.push(stmt(e,"DELETE FROM push_subscriptions WHERE session IN (SELECT hash FROM sessions WHERE member=?)",id),stmt(e,"DELETE FROM sessions WHERE member=?",id),stmt(e,"DELETE FROM device_sessions WHERE member=?",id));await batch(e,changes);return j({ok:true})}
+ if(/^\/api\/admin\/members\/[a-f0-9]{64}$/.test(p)&&m==="PATCH"){admin(u);const id=p.split("/").pop(),b=await body(r);if(typeof b.active!=="boolean")fail(400,"حالة غير صالحة");if(await v4deleted(e,id))fail(410,"تم حذف الحساب نهائيًا");if(!await row(e,"SELECT id FROM members WHERE id=?",id))fail(404,"العضو غير موجود");const changes=[stmt(e,"UPDATE members SET active=? WHERE id=?",b.active?1:0,id),auditStmt(e,u.id,b.active?"member_enable":"member_disable",id)];if(!b.active)changes.push(stmt(e,"DELETE FROM push_subscriptions WHERE session IN (SELECT hash FROM sessions WHERE member=?)",id),stmt(e,"DELETE FROM sessions WHERE member=?",id),stmt(e,"DELETE FROM device_sessions WHERE member=?",id));await batch(e,changes);return j({ok:true})}
  if(p==="/api/admin/devices"&&m==="GET"){
   admin(u);const id=url.searchParams.get("member");
   const extra=id?" AND d.member=?":"",args=id?[now(),id]:[now()];
@@ -323,3 +430,4 @@ async function route(r,e){const url=new URL(r.url),p=url.pathname.replace(/\/$/,
  fail(404,"المسار غير موجود")}
 export default {async fetch(r,e,ctx){e={...e,pushContext:ctx};let response;let allowed;try{allowed=new URL(e.APP_URL).origin}catch{return j({error:"التطبيق غير مهيأ"},503)}const origin=r.headers.get("origin");if(origin&&origin!==allowed)return j({error:"Origin not allowed"},403);const cors={"Access-Control-Allow-Origin":allowed,"Access-Control-Allow-Methods":"GET,POST,PUT,PATCH,DELETE,OPTIONS","Access-Control-Allow-Headers":"Authorization,Content-Type,Content-Range","Access-Control-Max-Age":"600","Vary":"Origin","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"};try{if(r.method==="OPTIONS")response=new Response(null,{status:204});else response=await route(r,e)}catch(err){response=j({error:err instanceof Err?err.message:"خطأ في الخادم؛ حاول مرة أخرى"},err instanceof Err?err.status:500)}return new Response(response.body,{status:response.status,headers:{...Object.fromEntries(response.headers),...cors}})}};
 export {clean,hash,encrypt,decrypt,sessionURL,CHUNK,validPushEndpoint,pushPayload};
+
