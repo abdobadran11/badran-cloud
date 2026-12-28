@@ -54,16 +54,12 @@ async function mock(context){
  });
  return {chunks:()=>chunks,postCount:()=>postCount,policy:()=>policy,revoked:()=>revoked};
 }
-test('responsive PWA preview, installation help and file queue',async()=>{
+test('code-only login, installation help and file queue',async()=>{
  const srv=await serve();let browser;
  try{browser=await launch();
  for(const viewport of [{width:390,height:844},{width:1440,height:900}]){
   const page=await browser.newPage({viewport,serviceWorkers:'block'});const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.goto(srv.url);assert.equal(await page.locator('#setup').isVisible(),true);await page.click('#demo');
-  await page.locator('#folder').fill('فعالية / صور');await page.locator('#files').setInputFiles({name:'test.mp4',mimeType:'video/mp4',buffer:Buffer.from('test data')});assert.equal(await page.locator('#stat-count').textContent(),'1');
-  await page.locator('.file-row input').fill('فيديو الفعالية.mp4');await page.click('#start');assert.match(await page.locator('#toast').textContent(),/غير متصل/);
-  await page.click('#admin-nav');assert.equal(await page.locator('#page-admin').isVisible(),true);assert.equal(await page.locator('#connect-drive').isDisabled(),true);
-  for(const id of ['stats-nav','devices-nav','audit-nav'])await page.click('#'+id);
+  await page.goto(srv.url);assert.equal(await page.locator('#setup').isVisible(),true);assert.equal(await page.locator('#demo').count(),0);assert.equal(await page.locator('#workspace').isVisible(),false);assert.equal(await page.locator('#login-form').isVisible(),true);assert.deepEqual(await page.evaluate(()=>[percent(0,100,false),percent(25,100,false),percent(50,100,false),percent(99,100,false),percent(100,100,false),percent(100,100,true)]),[0,25,50,99,99,100]);
   await page.click('#install');assert.equal(await page.locator('#about-dialog').isVisible(),true);await page.click('#close-about');
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);assert.deepEqual(errors,[]);await page.close();
  } }finally{await browser?.close();await srv.close()}
@@ -74,8 +70,8 @@ test('member persistence, automatic uncertain-chunk recovery and duplicate preve
  await page.goto(srv.url);await page.fill('#code','MEMBER_CODE_12345678901234567890');await page.click('#login-form button');await page.locator('#workspace').waitFor();assert.equal(await page.locator('#admin-nav').isVisible(),false);
  assert.equal(await page.evaluate(()=>!!localStorage.getItem('bc-member-token-v2')),true);
  await page.close();page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));await page.goto(srv.url);await page.locator('#workspace').waitFor();assert.match(await page.locator('#role').textContent(),/رفع فقط/);
- await page.fill('#folder','فعاليات');await page.locator('#files').setInputFiles({name:'test.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4194305,65)});await page.click('#start');
- await until(async()=>/مكتمل/.test(await page.locator('.file-row').first().textContent()),20000);
+ await page.fill('#folder','فعاليات');await page.locator('#files').setInputFiles({name:'test.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4194305,65)});assert.match(await page.locator('.file-row').first().textContent(),/0%/);assert.equal(await page.locator('#stat-percent').textContent(),'0%');await page.click('#start');
+ await until(async()=>/مكتمل/.test(await page.locator('.file-row').first().textContent()),20000);assert.match(await page.locator('.file-row').first().textContent(),/100%/);assert.equal(await page.locator('#stat-percent').textContent(),'100%');assert.equal(await page.locator('#stat-progress').evaluate(e=>e.value),100);
  assert.deepEqual(state.chunks(),['bytes 0-4194303/4194305','bytes 4194304-4194304/4194305']);
  await page.locator('#files').setInputFiles({name:'duplicate.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4194305,65)});await page.click('#start');await until(async()=>/مكرر/.test(await page.locator('.file-row').last().textContent()));
  assert.equal(state.postCount(),2);
