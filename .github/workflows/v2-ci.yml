@@ -1,7 +1,7 @@
 name: BADRAN CLOUD V2–V3 QA
 on:
   push:
-    branches: ["develop/v2", "develop/v3"]
+    branches: ["develop/v2", "develop/v3", "hotfix/v3-code-only-progress"]
   workflow_dispatch:
 permissions:
   contents: read
