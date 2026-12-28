@@ -1,6 +1,6 @@
 /* V3 offline shell and bounded background upload. No private API replies cached. */
 importScripts('./queue.v3.js');
-const CACHE="badran-cloud-v6",SHELL=["./","./index.html","./style.v3.css?v=3.1.0","./style.v3.css","./queue.v3.js","./app.v3.js?v=3.1.0","./app.v3.js?v=3.0.1","./app.v3.js","./xlsx.v2.js","./icon.svg","./icon-192.png","./icon-512.png","./manifest.webmanifest","./fonts/cairo-arabic.woff2","./fonts/cairo-latin.woff2","./fonts/cairo-latin-ext.woff2"];
+const CACHE="badran-cloud-v7",SHELL=["./","./index.html","./style.v3.css?v=4.0.0","./style.v3.css?v=3.1.0","./style.v3.css","./queue.v3.js","./app.v3.js?v=4.0.0","./app.v3.js?v=3.1.0","./app.v3.js?v=3.0.1","./app.v3.js","./xlsx.v2.js","./icon.svg","./icon-192.png","./icon-512.png","./manifest.webmanifest","./fonts/cairo-arabic.woff2","./fonts/cairo-latin.woff2","./fonts/cairo-latin-ext.woff2"];
 self.addEventListener("install",e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting())));
 self.addEventListener("activate",e=>e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE&&k.startsWith("badran-cloud-")).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(e.request.method!=="GET"||u.origin!==self.location.origin||!u.pathname.startsWith(new URL(self.registration.scope).pathname))return;
@@ -9,7 +9,7 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(e.request.me
  if(SHELL.some(p=>new URL(p,self.registration.scope).pathname===u.pathname))e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request)));
 });
 const message=body=>self.registration.showNotification("BADRAN CLOUD",{body,icon:"./icon-192.png",badge:"./icon-192.png",tag:"bc-upload",data:{url:self.registration.scope}});
-self.addEventListener("push",e=>{let v;try{v=e.data?.json()}catch{}const messages={complete:"تم حفظ ملف في الأرشيف بنجاح.",test:"تم تفعيل إشعارات BADRAN CLOUD.",failed:"تعذر استكمال رفع ملف. افتح التطبيق للمراجعة."};e.waitUntil(message(messages[v?.event]||"لديك تحديث جديد في الأرشيف."))});
+self.addEventListener("push",e=>{let v;try{v=e.data?.json()}catch{}const messages={complete:"تم حفظ ملف في الأرشيف بنجاح.",task:"تم إسناد مهمة جديدة. افتح التطبيق للمراجعة.",test:"تم تفعيل إشعارات BADRAN CLOUD.",failed:"تعذر استكمال رفع ملف. افتح التطبيق للمراجعة."};e.waitUntil(message(messages[v?.event]||"لديك تحديث جديد في الأرشيف."))});
 self.addEventListener("notificationclick",e=>{e.notification.close();e.waitUntil(clients.matchAll({type:"window",includeUncontrolled:true}).then(async list=>{for(const c of list)if(c.url.startsWith(self.registration.scope)){await c.focus();return}await clients.openWindow(self.registration.scope)}))});
 self.addEventListener("sync",e=>{if(e.tag!=="bc-v3-upload")return;e.waitUntil((async()=>{
  if(!navigator.locks)return;
@@ -25,3 +25,4 @@ self.addEventListener("sync",e=>{if(e.tag!=="bc-v3-upload")return;e.waitUntil((a
  }
  if(remaining)throw Error("Pending uploads; retry when OS allows");
 })())});
+
