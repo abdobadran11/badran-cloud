@@ -60,3 +60,8 @@ CREATE INDEX IF NOT EXISTS v4_tasks_member ON v4_tasks(member,updated);
 CREATE TABLE IF NOT EXISTS v4_reviews(
  upload TEXT PRIMARY KEY REFERENCES uploads(id), state TEXT NOT NULL CHECK(state IN ('approved','rejected','redo')), note TEXT NOT NULL, actor TEXT NOT NULL, updated INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS v4_shares(
+ id TEXT PRIMARY KEY, upload TEXT NOT NULL REFERENCES uploads(id), recipient TEXT NOT NULL REFERENCES members(id),
+ expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS v4_shares_recipient ON v4_shares(recipient,expires);
